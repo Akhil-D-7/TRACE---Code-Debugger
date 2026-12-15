@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TRACE Phase 3 screenshots</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #111;
+      --card: #1d1d1d;
+      --border: #333;
+      --fg: #f0f2f4;
+      --muted: #9ba1a8;
+      --accent: #ffa116;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px;
+      background: var(--bg);
+      color: var(--fg);
+      font: 14px/1.5 "Inter", "Segoe UI", system-ui, sans-serif;
+    }
+    h1 { margin: 0 0 6px; font-size: 22px; letter-spacing: -0.01em; }
+    p.lede { margin: 0 0 24px; color: var(--muted); max-width: 820px; }
+    h2 { margin: 28px 0 12px; font-size: 15px; color: var(--accent); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; }
+    figure { margin: 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--card); }
+    figure img { display: block; width: 100%; height: auto; background: #000; }
+    figcaption { padding: 9px 12px; color: var(--muted); font-size: 12px; }
+    figcaption strong { color: var(--fg); font-weight: 600; }
+    .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 900px) { .pair { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <h1>TRACE Phase 3 — before / after</h1>
+  <p class="lede">
+    Captured in headless Chrome from the local TRACE app. The editor keeps its Phase 2
+    13px/18px typography; the changes are in control hierarchy, execution-board rhythm,
+    result comparison, and error reporting.
+  </p>
+
+  <h2>Idle workspace at 1366×768</h2>
+  <div class="pair">
+    <figure>
+      <img src="before-idle-1366.png" alt="TRACE before Phase 3 at 1366 by 768" />
+      <figcaption><strong>Before</strong> — bright Run button, compact all-caps section labels, large empty Variables card.</figcaption>
+    </figure>
+    <figure>
+      <img src="after-idle-1366.png" alt="TRACE after Phase 3 at 1366 by 768" />
+      <figcaption><strong>After</strong> — calmer primary button, shared labels and controls, tighter board surfaces.</figcaption>
+    </figure>
+  </div>
+
+  <h2>Result states</h2>
+  <div class="grid">
+    <figure>
+      <img src="after-paused-1366.png" alt="Paused at method entry" />
+      <figcaption><strong>Paused at entry</strong> — locked code, captured locals, no fabricated result.</figcaption>
+    </figure>
+    <figure>
+      <img src="after-accepted-1366.png" alt="Accepted result" />
+      <figcaption><strong>Accepted</strong> — expected match and returned value; no comparison card when accepted.</figcaption>
+    </figure>
+    <figure>
+      <img src="after-wrong-1366.png" alt="Wrong answer comparison" />
+      <figcaption><strong>Wrong Answer</strong> — expected, actual, input, and text-comparison note.</figcaption>
+    </figure>
+    <figure>
+      <img src="after-runtime-paused-1366.png" alt="Paused on an exception" />
+      <figcaption><strong>Exception pause</strong> — debuggable exception stop with the original message and line.</figcaption>
+    </figure>
+  </div>
+
+  <h2>Error states</h2>
+  <div class="grid">
+    <figure>
+      <img src="after-runtime-1366.png" alt="Terminal runtime error" />
+      <figcaption><strong>Runtime Error</strong> — plain-language cause, original exception, line, and collapsed stack trace.</figcaption>
+    </figure>
+    <figure>
+      <img src="after-compile-1366.png" alt="Compilation error" />
+      <figcaption><strong>Compilation Error</strong> — no session started; preserved compiler message and honest line availability.</figcaption>
+    </figure>
+    <figure>
+      <img src="after-invalid-1366.png" alt="Invalid input" />
+      <figcaption><strong>Invalid Input</strong> — exact rejected input, parser message, and argument-list hint.</figcaption>
+    </figure>
+    <figure>
+      <img src="after-timeout-1366.png" alt="Time limit exceeded" />
+      <figcaption><strong>Time Limit Exceeded</strong> — deadline explanation, preserved snapshot, and Stop/review path.</figcaption>
+    </figure>
+  </div>
+
+  <h2>Responsive comparison</h2>
+  <div class="pair">
+    <figure>
+      <img src="after-wrong-1920.png" alt="Wrong answer at 1920 by 1080" />
+      <figcaption><strong>1920×1080</strong> — balanced compare grid and no overflow.</figcaption>
+    </figure>
+    <figure>
+      <img src="after-wrong-1000.png" alt="Wrong answer at 1000 by 700" />
+      <figcaption><strong>1000×700</strong> — controls and compare values remain usable.</figcaption>
+    </figure>
+  </div>
+</body>
+</html>

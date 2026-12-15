@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "TRACE — LeetCode Handoff",
+  "version": "1.0.0",
+  "description": "Send the active LeetCode problem, examples, and editor code to your local TRACE debugger.",
+  "permissions": ["activeTab", "scripting", "storage", "tabs"],
+  "host_permissions": [
+    "https://leetcode.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Send to TRACE",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://leetcode.com/problems/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
