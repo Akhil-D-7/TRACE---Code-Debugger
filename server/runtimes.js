@@ -27,11 +27,14 @@ async function candidatesFor(lang) {
   }
   out.push(...base);
   if (process.platform === 'win32') {
-    const fallback = 'C:\\Program Files\\Java\\latest\\bin\\javac.exe';
-    try {
-      await fs.access(fallback);
-      out.push(fallback);
-    } catch { /* ignore */ }
+    for (const root of ['C:\\Program Files\\Java', 'C:\\Program Files\\Eclipse Adoptium']) {
+      try {
+        const entries = await fs.readdir(root, { withFileTypes: true });
+        for (const entry of entries.filter((item) => item.isDirectory()).sort((a, b) => b.name.localeCompare(a.name, undefined, { numeric: true }))) {
+          out.push(path.join(root, entry.name, 'bin', 'javac.exe'));
+        }
+      } catch { /* optional install location */ }
+    }
   }
   return [...new Set(out)];
 }

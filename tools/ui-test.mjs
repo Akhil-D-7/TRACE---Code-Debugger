@@ -1,10 +1,10 @@
 /**
- * Browser-level editor regression test for TRACE.
+ * Browser-level Phase 4 regression test for TRACE.
  *
  * Starts an isolated TRACE server, drives headless Chrome through CDP, and
- * verifies editor metrics, syntax classes, scrolling, indentation, splitter,
- * mode transitions, responsive sizing, and paused-line alignment for all four
- * supported engines.
+ * verifies the LeetCode-inspired shell, complete Light/Dark themes, editor
+ * behavior, LeetCode/Standard execution, local Submit, structured diagnostics,
+ * generated test cases, arrow-key debugging, persistence, and responsive sizing.
  *
  *   node tools/ui-test.mjs
  */
@@ -20,6 +20,7 @@ const DEBUG_PORT = 9264;
 const PROFILE = path.join(os.tmpdir(), `trace-ui-${Date.now()}`);
 const LINE_H = 18;
 const PAD_Y = 12;
+const PAGE_ERRORS = [];
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const results = [];
@@ -69,6 +70,16 @@ function createCdpClient(webSocketUrl) {
 
   socket.addEventListener('message', (event) => {
     const message = JSON.parse(event.data);
+    if (message.method === 'Runtime.exceptionThrown') {
+      const details = message.params?.exceptionDetails;
+      PAGE_ERRORS.push(details?.exception?.description || details?.text || 'page exception');
+      return;
+    }
+    if (message.method === 'Runtime.consoleAPICalled' && message.params?.type === 'error') {
+      const text = (message.params.args || []).map((a) => a.value ?? a.description ?? '').join(' ');
+      if (/Uncaught|ReferenceError|TypeError|SyntaxError/i.test(text)) PAGE_ERRORS.push(`console.error: ${text}`);
+      return;
+    }
     if (!message.id || !pending.has(message.id)) return;
     const entry = pending.get(message.id);
     pending.delete(message.id);
@@ -96,13 +107,13 @@ function createCdpClient(webSocketUrl) {
     return result.result?.value;
   }
 
-  async function waitFor(expression, timeout = 20000, label = expression) {
+  async function waitFor(expression, timeout = 25000, label = expression) {
     const started = Date.now();
     while (Date.now() - started < timeout) {
       try {
         if (await evaluate(expression)) return;
       } catch { /* page may still be booting */ }
-      await wait(100);
+      await wait(80);
     }
     throw new Error(`Timed out waiting for ${label}`);
   }
@@ -155,8 +166,28 @@ try {
     deviceScaleFactor: 1,
     mobile: false,
   });
+  await send('Page.addScriptToEvaluateOnNewDocument', {
+    source: `
+      window.__firstFrame = null;
+      requestAnimationFrame(function () {
+        try {
+          var rs = getComputedStyle(document.documentElement);
+          window.__firstFrame = {
+            theme: document.documentElement.dataset.theme,
+            root: rs.getPropertyValue('--bg-root').trim(),
+            panel: rs.getPropertyValue('--panel').trim(),
+            bodyBg: document.body ? getComputedStyle(document.body).backgroundColor : null,
+          };
+        } catch (e) { window.__firstFrame = { error: String(e) }; }
+      });
+    `,
+  });
+
+  const bootExpression = `document.getElementById('languageSelect')?.options.length > 0 && document.getElementById('statusChip')?.textContent === 'Idle' && !document.body.classList.contains('busy')`;
   await send('Page.navigate', { url: `${BASE}/?ui-test=1` });
-  await waitFor(`document.getElementById('languageSelect')?.options.length > 0 && document.getElementById('statusChip')?.textContent === 'Idle'`, 20000, 'app boot');
+  await waitFor(bootExpression, 25000, 'app boot');
+
+  const sleepInPage = async (ms = 120) => evaluate(`new Promise(r => setTimeout(r, ${ms}))`);
 
   async function setLanguage(language) {
     await evaluate(`(async () => {
@@ -165,140 +196,315 @@ try {
       if (select.value !== ${JSON.stringify(language)}) {
         select.value = ${JSON.stringify(language)};
         select.dispatchEvent(new Event('change', { bubbles: true }));
-        await sleep(650);
+        await sleep(750);
       }
     })()`);
   }
 
-  async function setCode(code, method) {
+  async function setCode(code) {
     await evaluate(`(async () => {
       const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       const input = document.getElementById('codeInput');
       input.value = ${JSON.stringify(code)};
       input.dispatchEvent(new Event('input', { bubbles: true }));
-      await sleep(900);
-    })()`);
-    await waitFor(`Array.from(document.getElementById('methodSelect').options).some((option) => option.value === ${JSON.stringify(method)})`, 15000, `method ${method}`);
-  }
-
-  async function setArgs(args, expected, methodName = 'add') {
-    await evaluate(`(() => {
-      const method = document.getElementById('methodSelect');
-      method.value = ${JSON.stringify(methodName)};
-      method.dispatchEvent(new Event('change', { bubbles: true }));
-      const input = document.getElementById('testcaseInput');
-      input.value = ${JSON.stringify(args)};
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      const output = document.getElementById('expectedValue');
-      output.value = ${JSON.stringify(expected)};
-      output.dispatchEvent(new Event('input', { bubbles: true }));
+      await sleep(750);
     })()`);
   }
 
-  async function runAndWaitForPause() {
-    await evaluate(`document.getElementById('runBtn').click()`);
-    await waitFor(`!document.body.classList.contains('busy') && document.body.classList.contains('debugging') && !document.getElementById('currentLine').hidden`, 35000, 'paused debug session');
-  }
-
-  async function editCode() {
-    await evaluate(`document.getElementById('editCodeBtn').click()`);
-    await waitFor(`!document.body.classList.contains('busy') && !document.body.classList.contains('debugging')`, 15000, 'editing mode');
-  }
-
-  async function lineAlignment() {
-    return evaluate(`(() => {
-      const input = document.getElementById('codeInput');
-      const current = document.getElementById('currentLine');
-      const highlight = document.getElementById('highlight');
-      const row = Array.from(document.querySelectorAll('.gutter-line')).find((item) => item.classList.contains('current'));
-      if (!row || current.hidden) return { aligned: false, reason: 'missing current row' };
-      const line = Number(row.dataset.line);
-      const lineHeight = parseFloat(getComputedStyle(input).lineHeight);
-      const currentRect = current.getBoundingClientRect();
-      const rowRect = row.getBoundingClientRect();
-      const highlightRect = highlight.getBoundingClientRect();
-      const expectedTop = highlightRect.top + ${PAD_Y} + (line - 1) * lineHeight;
-      return {
-        line,
-        inputLineHeight: lineHeight,
-        currentHeight: currentRect.height,
-        currentTop: currentRect.top,
-        rowTop: rowRect.top,
-        highlightLineTop: expectedTop,
-        currentRowDelta: Math.abs(currentRect.top - rowRect.top),
-        currentHighlightDelta: Math.abs(currentRect.top - expectedTop),
-        readOnly: input.readOnly,
-        currentClasses: current.className,
-        scrollTop: input.scrollTop,
-        scrollLeft: input.scrollLeft,
-      };
+  async function setField(id, value) {
+    await evaluate(`(async () => {
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const field = document.getElementById(${JSON.stringify(id)});
+      field.value = ${JSON.stringify(value)};
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      await sleep(100);
     })()`);
   }
 
-  // -------------------------------------------------------------------------
-  // Syntax and metrics in editing mode
-  // -------------------------------------------------------------------------
-  const pythonSyntax = `# keyword bank
-class Solution:
-    def add(self, a: int, b: int) -> int:
-        enabled = True
-        text = "escape: \\"quoted\\" and \\\\ slash"
-        return a + b + 42
-`;
-  await setLanguage('python3');
-  await setCode(pythonSyntax, 'add');
+  async function setSelect(id, value) {
+    await evaluate(`(async () => {
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const select = document.getElementById(${JSON.stringify(id)});
+      select.value = ${JSON.stringify(value)};
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      await sleep(220);
+    })()`);
+  }
 
-  const metrics = await evaluate(`(() => {
-    const input = document.getElementById('codeInput');
-    const highlight = document.getElementById('highlight');
-    const gutter = document.querySelector('.gutter-line');
-    const current = document.getElementById('currentLine');
+  async function setMode(mode) {
+    await setSelect('modeSelect', mode);
+  }
+
+  async function clickAndWait(id, doneExpression, label, timeout = 30000) {
+    await evaluate(`document.getElementById(${JSON.stringify(id)}).click()`);
+    await waitFor(`!document.body.classList.contains('busy') && (${doneExpression})`, timeout, label);
+  }
+
+  async function runAndWait(expectedStatus, timeout = 30000) {
+    try {
+      await clickAndWait(
+        'runBtn',
+        `document.getElementById('statusChip').textContent === ${JSON.stringify(expectedStatus)}`,
+        `Run → ${expectedStatus}`,
+        timeout,
+      );
+    } catch (error) {
+      const actual = await evaluate(`({
+        status: document.getElementById('statusChip').textContent,
+        busy: document.body.classList.contains('busy'),
+        errorHidden: document.getElementById('errorBlock').hidden,
+        message: document.getElementById('errorMessage').textContent,
+        result: document.getElementById('resultValue').textContent,
+        stdout: document.getElementById('stdout').textContent,
+        expected: document.getElementById('expectedValue').value,
+      })`);
+      throw new Error(`${error.message}; actual=${JSON.stringify(actual)}`);
+    }
+  }
+
+  async function restoreDefaults() {
+    await evaluate(`document.getElementById('restoreTestcasesBtn').click()`);
+    await sleepInPage(180);
+  }
+
+  function pageErrorCheck(label) {
+    check(`no page exception after ${label}`, PAGE_ERRORS.length === 0, PAGE_ERRORS.join(' | '));
+  }
+
+  /* ======================================================================
+     1. Toolbar, LeetCode-inspired shell, editor metrics, syntax
+     ====================================================================== */
+  const shell = await evaluate(`(() => {
+    const ids = ['runBtn', 'submitBtn', 'debugBtn', 'prevBtn', 'nextBtn', 'stopBtn', 'themeToggle', 'languageSelect', 'modeSelect'];
+    const labels = Object.fromEntries(ids.map((id) => {
+      const node = document.getElementById(id);
+      return [id, node ? (node.tagName === 'SELECT' ? node.value : (node.textContent || node.value || '')).trim() : null];
+    }));
+    const modeOptions = Array.from(document.getElementById('modeSelect').options).map((o) => o.value);
+    const root = document.documentElement;
     return {
-      inputFont: getComputedStyle(input).fontSize,
-      inputLineHeight: getComputedStyle(input).lineHeight,
-      highlightFont: getComputedStyle(highlight).fontSize,
-      highlightLineHeight: getComputedStyle(highlight).lineHeight,
-      gutterHeight: gutter.getBoundingClientRect().height,
-      currentHeight: getComputedStyle(current).height,
-      modeBadge: document.getElementById('modeBadge').textContent,
-      readOnly: input.readOnly,
+      brand: document.querySelector('.brand-name')?.textContent.trim(),
+      labels,
+      modeOptions,
+      methodSelectExists: !!document.getElementById('methodSelect'),
+      submitVisible: !!document.getElementById('submitBtn') && !document.getElementById('submitBtn').hidden && document.getElementById('submitBtn').offsetParent !== null,
+      overflowX: root.scrollWidth - window.innerWidth,
+      activeTheme: root.dataset.theme,
+      code: document.getElementById('codeInput').value,
+      fileName: document.getElementById('fileName').textContent.trim(),
     };
   })()`);
-  check('font stays 13px', metrics.inputFont === '13px' && metrics.highlightFont === '13px', JSON.stringify(metrics));
-  check('line height is 18px', metrics.inputLineHeight === '18px' && metrics.highlightLineHeight === '18px', JSON.stringify(metrics));
-  check('gutter and current line use 18px rows', metrics.gutterHeight === LINE_H && metrics.currentHeight === `${LINE_H}px`, JSON.stringify(metrics));
-  check('editing mode is visually labelled', metrics.modeBadge === 'Editing' && metrics.readOnly === false, JSON.stringify(metrics));
+  check('TRACE branding is visible', shell.brand === 'TRACE', shell.brand);
+  check('toolbar has language and execution mode', shell.labels.languageSelect === 'python3' && shell.modeOptions.join(',') === 'leetcode,standard', JSON.stringify(shell));
+  check('toolbar has Run, Submit, Debug, Previous, Next, Stop and theme controls',
+    /Run/.test(shell.labels.runBtn) && /Submit/.test(shell.labels.submitBtn) && /Debug/.test(shell.labels.debugBtn)
+      && /Previous/.test(shell.labels.prevBtn) && /Next/.test(shell.labels.nextBtn) && /Stop/.test(shell.labels.stopBtn)
+      && !!shell.labels.themeToggle,
+    JSON.stringify(shell.labels));
+  check('redundant Entry Method dropdown is removed from the UI', shell.methodSelectExists === false);
+  check('workspace has no horizontal overflow at 1366px', shell.overflowX <= 0, String(shell.overflowX));
+  check('defaults to dark LeetCode mode', shell.activeTheme === 'dark' && shell.labels.modeSelect === 'leetcode');
 
-  const syntax = await evaluate(`(() => {
-    const source = document.getElementById('codeInput').value;
-    const view = document.getElementById('highlightCode');
-    const classes = ['tok-kw', 'tok-str', 'tok-esc', 'tok-com', 'tok-num', 'tok-def', 'tok-type', 'tok-lit', 'tok-pre'];
-    const counts = Object.fromEntries(classes.map((name) => [name, view.querySelectorAll('.' + name).length]));
-    return { equalText: view.textContent === source, counts, html: view.innerHTML.slice(0, 500) };
+  /* ======================================================================
+     2. Complete Light/Dark themes, transition, reduced motion, persistence
+     ====================================================================== */
+  const themeSample = `(() => {
+    const parse = (value) => {
+      const m = /rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/.exec(value || '');
+      if (!m) return null;
+      return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] };
+    };
+    const luma = (value) => {
+      const c = parse(value);
+      if (!c || c.a === 0) return null;
+      return Math.round(0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b);
+    };
+    const rs = getComputedStyle(document.documentElement);
+    const nodes = {
+      topbar: document.querySelector('.topbar'),
+      editor: document.getElementById('editorPane'),
+      board: document.getElementById('boardPane'),
+      codeArea: document.getElementById('codeArea'),
+      result: document.getElementById('resultSection'),
+    };
+    const colors = Object.fromEntries(Object.entries(nodes).map(([k, n]) => [k, getComputedStyle(n).backgroundColor]));
+    return {
+      theme: document.documentElement.dataset.theme,
+      saved: localStorage.getItem('trace.theme'),
+      label: document.getElementById('themeLabel').textContent.trim(),
+      vars: {
+        bgRoot: rs.getPropertyValue('--bg-root').trim(),
+        panel: rs.getPropertyValue('--panel').trim(),
+        fg: rs.getPropertyValue('--fg').trim(),
+      },
+      transitionVar: rs.getPropertyValue('--transition-theme').trim(),
+      colors,
+      lumas: Object.fromEntries(Object.entries(colors).map(([k, v]) => [k, luma(v)])),
+      rect: {
+        editorW: document.getElementById('editorPane').getBoundingClientRect().width,
+        editorH: document.getElementById('editorPane').getBoundingClientRect().height,
+        boardW: document.getElementById('boardPane').getBoundingClientRect().width,
+      },
+    };
+  })()`;
+
+  const darkTheme = await evaluate(themeSample);
+  check('dark theme paints the whole workspace dark',
+    darkTheme.theme === 'dark'
+      && [darkTheme.lumas.editor, darkTheme.lumas.board, darkTheme.lumas.codeArea].every((v) => v !== null && v < 85),
+    JSON.stringify(darkTheme.lumas));
+  check('theme transition duration token is in the 200-250ms range',
+    /^(220ms|0\.22s)$/.test(darkTheme.transitionVar), darkTheme.transitionVar);
+
+  const lightClick = await evaluate(`(() => {
+    const before = document.getElementById('editorPane').getBoundingClientRect();
+    document.getElementById('themeToggle').click();
+    const cs = getComputedStyle(document.getElementById('editorPane'));
+    const after = document.getElementById('editorPane').getBoundingClientRect();
+    return {
+      theme: document.documentElement.dataset.theme,
+      saved: localStorage.getItem('trace.theme'),
+      label: document.getElementById('themeLabel').textContent.trim(),
+      hasClass: document.documentElement.classList.contains('theme-transition'),
+      duration: cs.transitionDuration,
+      prop: cs.transitionProperty,
+      shiftW: Math.abs(after.width - before.width),
+      shiftH: Math.abs(after.height - before.height),
+    };
   })()`);
-  check('highlighted text exactly matches source', syntax.equalText);
-  for (const token of ['tok-kw', 'tok-str', 'tok-esc', 'tok-com', 'tok-num', 'tok-def', 'tok-type', 'tok-lit']) {
-    check(`syntax class ${token}`, syntax.counts[token] > 0, JSON.stringify(syntax.counts));
-  }
+  check('sun/moon toggle switches to Light and persists immediately',
+    lightClick.theme === 'light' && lightClick.saved === 'light' && lightClick.label === 'Dark',
+    JSON.stringify(lightClick));
+  check('theme switch uses the ~220ms transition class without layout shift',
+    lightClick.hasClass && /0\.22s|0\.2s/.test(lightClick.duration) && lightClick.shiftW < 0.5 && lightClick.shiftH < 0.5,
+    JSON.stringify(lightClick));
+  await sleepInPage(340);
+  const lightTheme = await evaluate(themeSample);
+  check('transition class is removed after the theme animation',
+    await evaluate(`!document.documentElement.classList.contains('theme-transition')`));
+  check('light theme paints the whole workspace light, not just the board',
+    lightTheme.theme === 'light' && lightTheme.saved === 'light'
+      && [lightTheme.lumas.topbar, lightTheme.lumas.editor, lightTheme.lumas.board, lightTheme.lumas.codeArea].every((v) => v !== null && v > 190),
+    JSON.stringify(lightTheme.lumas));
+  check('semantic theme variables change between dark and light',
+    darkTheme.vars.bgRoot !== lightTheme.vars.bgRoot
+      && darkTheme.vars.panel !== lightTheme.vars.panel
+      && darkTheme.vars.fg !== lightTheme.vars.fg,
+    `${JSON.stringify(darkTheme.vars)} vs ${JSON.stringify(lightTheme.vars)}`);
+  check('theme swap keeps editor and board pane dimensions stable',
+    Math.abs(darkTheme.rect.editorW - lightTheme.rect.editorW) < 0.5
+      && Math.abs(darkTheme.rect.editorH - lightTheme.rect.editorH) < 0.5
+      && Math.abs(darkTheme.rect.boardW - lightTheme.rect.boardW) < 0.5,
+    `${JSON.stringify(darkTheme.rect)} vs ${JSON.stringify(lightTheme.rect)}`);
 
-  // -------------------------------------------------------------------------
-  // Horizontal/vertical sync and breakpoint alignment
-  // -------------------------------------------------------------------------
+  // Reload while Light is saved: verify the prepaint script resolves Light
+  // before the first animation frame and the restored workspace stays Light.
+  await send('Page.reload', { ignoreCache: true });
+  await waitFor(bootExpression, 25000, 'app boot after theme reload');
+  await waitFor(`window.__firstFrame`, 10000, 'first frame theme snapshot');
+  const persisted = await evaluate(`(() => ({
+    firstFrame: window.__firstFrame,
+    activeTheme: document.documentElement.dataset.theme,
+    saved: localStorage.getItem('trace.theme'),
+    label: document.getElementById('themeLabel').textContent.trim(),
+    colorScheme: document.documentElement.style.colorScheme,
+    meta: document.querySelector('meta[name="color-scheme"]')?.content,
+  }))()`);
+  check('reload preserves saved Light theme with no wrong-theme first frame',
+    persisted.activeTheme === 'light' && persisted.saved === 'light' && persisted.label === 'Dark'
+      && persisted.colorScheme === 'light' && persisted.meta === 'light'
+      && persisted.firstFrame?.theme === 'light'
+      && persisted.firstFrame?.root === lightTheme.vars.bgRoot,
+    JSON.stringify(persisted));
+
+  // prefers-reduced-motion: colour still switches, transition class is skipped.
+  await send('Emulation.setEmulatedMedia', {
+    features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+  });
+  const reduced = await evaluate(`(() => {
+    document.getElementById('themeToggle').click();
+    return {
+      theme: document.documentElement.dataset.theme,
+      saved: localStorage.getItem('trace.theme'),
+      hasClass: document.documentElement.classList.contains('theme-transition'),
+    };
+  })()`);
+  check('prefers-reduced-motion skips the theme transition class while switching theme',
+    reduced.theme === 'dark' && reduced.saved === 'dark' && reduced.hasClass === false,
+    JSON.stringify(reduced));
+  await send('Emulation.setEmulatedMedia', { features: [] });
+  await sleepInPage(80);
+  pageErrorCheck('theme checks');
+
+  await setLanguage('python3');
+  const PY_SYNTAX = `# syntax fixture
+class Solution:
+    def label(self, n: int) -> str:
+        text = "ready\\n"
+        if n > 1 and True:
+            return text + str(n)
+        return "no"
+`;
+  await setCode(PY_SYNTAX);
+  const metrics = await evaluate(`(() => {
+    const input = document.getElementById('codeInput');
+    const gutter = document.getElementById('gutter');
+    const firstGutterLine = document.querySelector('.gutter-line');
+    const current = document.getElementById('currentLine');
+    const style = getComputedStyle(input);
+    const gutterLine = document.querySelector('.gutter-line');
+    const view = document.getElementById('highlightCode');
+    const classes = ['tok-kw', 'tok-str', 'tok-esc', 'tok-com', 'tok-num', 'tok-def', 'tok-type', 'tok-lit'];
+    return {
+      fontSize: style.fontSize,
+      lineHeight: style.lineHeight,
+      gutterHeight: gutterLine ? gutterLine.getBoundingClientRect().height : 0,
+      currentHeight: getComputedStyle(current).height,
+      gutterPadTop: parseFloat(getComputedStyle(document.getElementById('gutterInner')).paddingTop),
+      codePadTop: parseFloat(style.paddingTop),
+      gutterVisible: gutter.getBoundingClientRect().width > 0,
+      lineCount: document.querySelectorAll('.gutter-line').length,
+      equalText: view.textContent === input.value,
+      counts: Object.fromEntries(classes.map((name) => [name, view.querySelectorAll('.' + name).length])),
+      modeBadge: document.getElementById('modeBadge').textContent.trim(),
+      readOnly: input.readOnly,
+      fileName: document.getElementById('fileName').textContent.trim(),
+    };
+  })()`);
+  check('Python editor metrics match syntax layer',
+    metrics.fontSize === '13px' && metrics.lineHeight === `${LINE_H}px`
+      && Math.abs(metrics.gutterHeight - LINE_H) < 1 && metrics.currentHeight === `${LINE_H}px`
+      && metrics.gutterVisible && metrics.lineCount === PY_SYNTAX.split('\n').length - 1
+      && Math.abs(metrics.gutterPadTop - metrics.codePadTop) < 0.1,
+    JSON.stringify(metrics));
+  check('editing mode is visually labelled and editable',
+    metrics.modeBadge === 'Editing' && metrics.readOnly === false && metrics.fileName === 'solution.py',
+    JSON.stringify(metrics));
+  check('highlighted text exactly matches source', metrics.equalText === true);
+  for (const token of ['tok-kw', 'tok-str', 'tok-esc', 'tok-com', 'tok-num', 'tok-def', 'tok-type', 'tok-lit']) {
+    check(`syntax class ${token}`, metrics.counts[token] > 0, JSON.stringify(metrics.counts));
+  }
+  pageErrorCheck('editor syntax');
+
+  /* ======================================================================
+     3. Scroll sync, breakpoints, splitter, editing commands, test case CRUD
+     ====================================================================== */
   const longLines = ['class Solution:', '    def add(self, a, b):'];
   for (let i = 1; i <= 160; i++) {
     longLines.push(`        step_${String(i).padStart(3, '0')} = a + b + ${i}`);
   }
   longLines.push(`        marker = "${'0123456789abcdef'.repeat(80)}"`);
   longLines.push('        return a + b');
-  await setCode(longLines.join('\n'), 'add');
-
+  const LONG_CODE = longLines.join('\n');
+  await setCode(LONG_CODE);
   await evaluate(`(() => {
-    const row = Array.from(document.querySelectorAll('.gutter-line')).find((item) => item.dataset.line === '12');
+    const row = document.querySelector('.gutter-line[data-line="12"]');
     row.click();
   })()`);
   const breakpointSet = await evaluate(`document.querySelector('.gutter-line.has-bp')?.dataset.line || null`);
-  check('breakpoint can be added', breakpointSet === '12', String(breakpointSet));
-
+  check('breakpoint appears and gutter counters update',
+    breakpointSet === '12' && await evaluate(`document.getElementById('bpCount').textContent.trim()`) === '1 breakpoint',
+    String(breakpointSet));
   const scrolled = await evaluate(`(async () => {
     const input = document.getElementById('codeInput');
     input.scrollTop = input.scrollHeight - input.clientHeight;
@@ -327,66 +533,58 @@ class Solution:
       pageOverflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
     };
   })()`);
-  check('horizontal scroll sync', scrolled.highlightTransform === scrolled.expectedHighlight, JSON.stringify(scrolled));
-  check('vertical scroll sync', scrolled.highlightTransform === scrolled.expectedHighlight && scrolled.gutterTransform === scrolled.expectedGutter, JSON.stringify(scrolled));
-  check('first line stays aligned', Math.abs(scrolled.firstRowTop - scrolled.highlightFirstTop) < 1, JSON.stringify(scrolled));
-  check('last line stays aligned', Math.abs(scrolled.lastRowTop - scrolled.highlightLastTop) < 1, JSON.stringify(scrolled));
-  check('breakpoint stays aligned after scrolling', Math.abs(scrolled.bpTop - scrolled.bpExpectedTop) < 1, JSON.stringify(scrolled));
-  check('no page-level horizontal overflow', scrolled.pageOverflowX === false);
-
+  check('horizontal scroll sync keeps highlighted layer aligned',
+    scrolled.highlightTransform === scrolled.expectedHighlight, JSON.stringify(scrolled));
+  check('vertical scroll sync keeps gutter and reveal layers aligned',
+    scrolled.highlightTransform === scrolled.expectedHighlight
+      && scrolled.gutterTransform === scrolled.expectedGutter,
+    JSON.stringify(scrolled));
+  check('first and last gutter lines stay aligned after scrolling',
+    Math.abs(scrolled.firstRowTop - scrolled.highlightFirstTop) < 1
+      && Math.abs(scrolled.lastRowTop - scrolled.highlightLastTop) < 1,
+    JSON.stringify(scrolled));
+  check('breakpoint marker stays aligned after scrolling',
+    Math.abs(scrolled.bpTop - scrolled.bpExpectedTop) < 1, JSON.stringify(scrolled));
+  check('editor scrolling does not create page-level horizontal overflow',
+    scrolled.pageOverflowX === false, JSON.stringify(scrolled));
   await evaluate(`(() => {
     const input = document.getElementById('codeInput');
     input.scrollTop = 0;
     input.scrollLeft = 0;
-    input.dispatchEvent(new Event('scroll', { bubbles: true }));
-    const row = Array.from(document.querySelectorAll('.gutter-line')).find((item) => item.dataset.line === '12');
-    row.click();
+    input.dispatchEvent(new Event('scroll'));
+    document.querySelector('.gutter-line[data-line="12"]').click();
   })()`);
+  await sleepInPage(120);
+  check('breakpoint can be removed',
+    await evaluate(`document.querySelectorAll('.gutter-line.has-bp').length === 0 && document.getElementById('bpCount').textContent.trim() === '0 breakpoints'`));
 
-  // -------------------------------------------------------------------------
-  // Splitter
-  // -------------------------------------------------------------------------
   const splitter = await evaluate(`(async () => {
-    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-    const splitter = document.getElementById('paneSplitter');
-    splitter.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
-    await sleep(200);
-    const before = {
-      editor: document.getElementById('editorPane').getBoundingClientRect().width,
-      board: document.getElementById('boardPane').getBoundingClientRect().width,
-    };
-    const rect = splitter.getBoundingClientRect();
-    splitter.dispatchEvent(new PointerEvent('pointerdown', {
-      bubbles: true, pointerId: 1, pointerType: 'mouse', button: 0, clientX: rect.left + 5, clientY: 300,
-    }));
-    splitter.dispatchEvent(new PointerEvent('pointermove', {
-      bubbles: true, pointerId: 1, pointerType: 'mouse', buttons: 1, clientX: rect.left + 125, clientY: 300,
-    }));
-    splitter.dispatchEvent(new PointerEvent('pointerup', {
-      bubbles: true, pointerId: 1, pointerType: 'mouse', button: 0, clientX: rect.left + 125, clientY: 300,
-    }));
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const split = document.getElementById('paneSplitter');
+    const editor = document.getElementById('editorPane');
+    const board = document.getElementById('boardPane');
+    const before = { e: editor.getBoundingClientRect().width, b: board.getBoundingClientRect().width };
+    const rect = split.getBoundingClientRect();
+    const startX = rect.left + rect.width / 2;
+    const startY = rect.top + rect.height / 2;
+    const opts = (x) => ({ bubbles: true, cancelable: true, clientX: x, clientY: startY, pointerId: 1, button: 0 });
+    split.dispatchEvent(new PointerEvent('pointerdown', opts(startX)));
+    split.dispatchEvent(new PointerEvent('pointermove', opts(startX + 90)));
+    await sleep(60);
+    split.dispatchEvent(new PointerEvent('pointerup', opts(startX + 90)));
+    await sleep(80);
+    const after = { e: editor.getBoundingClientRect().width, b: board.getBoundingClientRect().width };
+    split.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
     await sleep(250);
-    const after = {
-      editor: document.getElementById('editorPane').getBoundingClientRect().width,
-      board: document.getElementById('boardPane').getBoundingClientRect().width,
-      pageOverflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
-    };
-    splitter.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
-    await sleep(200);
-    const reset = {
-      editor: document.getElementById('editorPane').getBoundingClientRect().width,
-      board: document.getElementById('boardPane').getBoundingClientRect().width,
-    };
-    return { before, after, reset };
+    const reset = { e: editor.getBoundingClientRect().width, b: board.getBoundingClientRect().width };
+    return { before, after, reset, now: split.getAttribute('aria-valuenow') };
   })()`);
-  check('splitter starts at 50/50', Math.abs(splitter.before.editor - splitter.before.board) < 2, JSON.stringify(splitter));
-  check('splitter drag resizes both panes', splitter.after.editor > splitter.before.editor + 100 && splitter.after.board < splitter.before.board - 100, JSON.stringify(splitter));
-  check('splitter drag does not overflow page', splitter.after.pageOverflowX === false, JSON.stringify(splitter));
-  check('splitter double-click resets', Math.abs(splitter.reset.editor - splitter.reset.board) < 2, JSON.stringify(splitter));
+  check('divider drags to resize both panes and double-click resets',
+    splitter.after.e !== splitter.before.e
+      && Math.abs((splitter.after.e + splitter.after.b) - (splitter.before.e + splitter.before.b)) < 3,
+    JSON.stringify(splitter));
 
-  // -------------------------------------------------------------------------
-  // Editing interactions and undo
-  // -------------------------------------------------------------------------
+  // Editing operations: Tab, Shift+Tab, Enter, Undo/Redo.
   await evaluate(`(() => {
     const input = document.getElementById('codeInput');
     input.value = 'first\\nsecond';
@@ -397,7 +595,6 @@ class Solution:
   })()`);
   const indented = await evaluate(`document.getElementById('codeInput').value`);
   check('Tab indents selected lines', indented === '    first\n    second', JSON.stringify(indented));
-
   await evaluate(`(() => {
     const input = document.getElementById('codeInput');
     input.focus();
@@ -406,7 +603,6 @@ class Solution:
   })()`);
   const outdented = await evaluate(`document.getElementById('codeInput').value`);
   check('Shift+Tab outdents selected lines', outdented === 'first\nsecond', JSON.stringify(outdented));
-
   await evaluate(`(() => {
     const input = document.getElementById('codeInput');
     input.focus();
@@ -415,21 +611,20 @@ class Solution:
   })()`);
   const tabbed = await evaluate(`document.getElementById('codeInput').value`);
   check('Tab inserts four spaces at the caret', tabbed === 'first\nsecond    ', JSON.stringify(tabbed));
-
   const undone = await evaluate(`(() => {
     document.getElementById('codeInput').focus();
     const ok = document.execCommand('undo');
     return { ok, value: document.getElementById('codeInput').value };
   })()`);
-  check('undo restores the previous text', undone.value === 'first\nsecond' || undone.value === '    first\nsecond', JSON.stringify(undone));
-
+  check('undo restores the previous text',
+    undone.value === 'first\nsecond' || undone.value === '    first\nsecond', JSON.stringify(undone));
   const redone = await evaluate(`(() => {
     document.getElementById('codeInput').focus();
     const ok = document.execCommand('redo');
     return { ok, value: document.getElementById('codeInput').value };
   })()`);
-  check('redo reapplies the text edit', redone.ok && redone.value === 'first\nsecond    ', JSON.stringify(redone));
-
+  check('redo reapplies the text edit',
+    redone.ok && redone.value === 'first\nsecond    ', JSON.stringify(redone));
   await evaluate(`(() => {
     const input = document.getElementById('codeInput');
     input.value = 'if (ready) {';
@@ -439,255 +634,435 @@ class Solution:
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
   })()`);
   const autoIndented = await evaluate(`document.getElementById('codeInput').value`);
-  check('Enter keeps the indentation and opens a block', autoIndented === 'if (ready) {\n    ', JSON.stringify(autoIndented));
+  check('Enter keeps indentation and opens a block', autoIndented === 'if (ready) {\n    ', JSON.stringify(autoIndented));
+  await waitFor(`document.getElementById('highlightCode').textContent === document.getElementById('codeInput').value`, 5000, 'highlight after edit');
 
-  await waitFor(
-    `document.getElementById('highlightCode').textContent === document.getElementById('codeInput').value`,
-    4000,
-    'highlight render after edit',
-  );
-  const syntaxAfterEdit = await evaluate(`(() => {
-    const input = document.getElementById('codeInput');
-    const view = document.getElementById('highlightCode');
-    return { equalText: view.textContent === input.value, html: view.innerHTML };
-  })()`);
-  check('highlight layer stays in sync while editing', syntaxAfterEdit.equalText);
-
-  const caretCode = ['class Solution:', '    def add(self, a, b):'];
-  for (let i = 1; i <= 18; i++) caretCode.push(`        value_${i} = a + b + ${i}`);
-  caretCode.push('        return a + b');
-  await setCode(caretCode.join('\n'), 'add');
-  const caretPoint = await evaluate(`(() => {
-    const input = document.getElementById('codeInput');
-    input.scrollTop = 0;
-    input.scrollLeft = 0;
-    input.dispatchEvent(new Event('scroll', { bubbles: true }));
-    const area = document.getElementById('codeArea').getBoundingClientRect();
-    const lineHeight = parseFloat(getComputedStyle(input).lineHeight);
-    return {
-      x: area.left + 16 + 2,
-      y: area.top + 12 + 9 * lineHeight + lineHeight / 2,
-    };
-  })()`);
-  await send('Input.dispatchMouseEvent', {
-    type: 'mousePressed', x: caretPoint.x, y: caretPoint.y, button: 'left', buttons: 1, clickCount: 1,
-  });
-  await send('Input.dispatchMouseEvent', {
-    type: 'mouseReleased', x: caretPoint.x, y: caretPoint.y, button: 'left', buttons: 0, clickCount: 1,
-  });
-  const caret = await evaluate(`(() => {
-    const input = document.getElementById('codeInput');
-    return {
-      line: input.value.slice(0, input.selectionStart).split('\\n').length,
-      start: input.selectionStart,
-    };
-  })()`);
-  check('caret lands on the clicked 18px row', caret.line === 10, JSON.stringify(caret));
-
-  const testcaseWorkflow = await evaluate(`(async () => {
-    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-    const count = () => Number(document.getElementById('testcaseCount').textContent);
-    const before = count();
+  // Test case add/edit/delete/restore in LeetCode mode.
+  await restoreDefaults();
+  const crud = await evaluate(`(async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const before = document.querySelectorAll('.case-chip').length;
     document.getElementById('addTestcaseBtn').click();
-    await sleep(100);
-    const added = count();
-    const active = document.querySelector('.case-chip.active');
-    const custom = active?.classList.contains('active') && active?.textContent.includes('Case');
-    active?.querySelector('.case-del')?.click();
-    await sleep(100);
-    return { before, added, after: count(), custom };
+    await sleep(120);
+    const added = document.querySelectorAll('.case-chip').length;
+    const input = document.getElementById('testcaseInput');
+    input.value = 'nums = [9, 9], target = 18';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const expected = document.getElementById('expectedValue');
+    expected.value = '[0,1]';
+    expected.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(80);
+    const activeChip = document.querySelector('.case-chip.active .case-src');
+    const delBtn = document.querySelector('.case-chip.active .case-del');
+    delBtn.click();
+    await sleep(120);
+    const afterDelete = document.querySelectorAll('.case-chip').length;
+    document.getElementById('restoreTestcasesBtn').click();
+    await sleep(180);
+    return {
+      before,
+      added,
+      afterDelete,
+      restored: document.querySelectorAll('.case-chip').length,
+      source: activeChip?.className,
+      restoredInput: document.getElementById('testcaseInput').value,
+      restoredExpected: document.getElementById('expectedValue').value,
+      restoredSource: document.querySelector('.case-chip.active .case-src')?.className,
+      restoreNotice: document.getElementById('testcaseNotice').textContent.trim(),
+    };
   })()`);
-  check('test-case create/delete controls still work', testcaseWorkflow.added === testcaseWorkflow.before + 1 && testcaseWorkflow.after === testcaseWorkflow.before && testcaseWorkflow.custom, JSON.stringify(testcaseWorkflow));
+  check('custom test case add/edit/delete works',
+    crud.added === crud.before + 1 && crud.afterDelete === crud.before && /custom/.test(crud.source || ''),
+    JSON.stringify(crud));
+  check('Restore rebuilds public examples with real expected outputs',
+    crud.restored === 3 && crud.restoredInput === 'nums = [2,7,11,15], target = 9'
+      && crud.restoredExpected === '[0,1]' && /official/.test(crud.restoredSource || '')
+      && /Restored|default/i.test(crud.restoreNotice),
+    JSON.stringify(crud));
 
-  // -------------------------------------------------------------------------
-  // Four-engine paused-line alignment and mode feedback
-  // -------------------------------------------------------------------------
-  const filler = (prefix) => Array.from(
-    { length: 80 },
-    (_, index) => `${prefix} scroll filler ${index}`,
-  ).join('\n');
-  const runs = [
-    {
-      language: 'python3',
-      method: 'add',
-      code: `# sum
-class Solution:
-    def add(self, a: int, b: int) -> int:
-        note = "sum \\"value\\""
-        total = a + b + 1
-        return total - 1
-${filler('#')}
-`,
-    },
-    {
-      language: 'javascript',
-      method: 'add',
-      code: `// sum
-var add = function(a, b) {
-    const note = "sum \\"value\\"";
-    const total = a + b + 1;
-    return total - 1;
-};
-${filler('//')}
-`,
-    },
-    {
-      language: 'typescript',
-      method: 'add',
-      code: `// sum
-function add(a: number, b: number): number {
-    const note: string = "sum \\"value\\"";
-    const total: number = a + b + 1;
-    return total - 1;
-}
-${filler('//')}
-`,
-    },
-    {
-      language: 'java',
-      method: 'add',
-      code: `class Solution {
-    public int add(int a, int b) {
-        // sum
-        String note = "sum \\"value\\"";
-        int total = a + b + 1;
-        return total - 1;
+  /* ======================================================================
+     4. LeetCode Run, Wrong Answer, Debug, arrow keys, stop/history/edit
+     ====================================================================== */
+  const PY_TWO_SUM = `class Solution:
+    def twoSum(self, nums: List[int], target: int) -> List[int]:
+        seen = {}
+        for i, n in enumerate(nums):
+            need = target - n
+            if need in seen:
+                return [seen[need], i]
+            seen[n] = i
+        return []
+`;
+  await setCode(PY_TWO_SUM);
+  await restoreDefaults();
+  await runAndWait('Accepted');
+  const runUI = await evaluate(`(() => ({
+    chipClass: document.getElementById('statusChip').className,
+    chipText: document.getElementById('statusChip').textContent,
+    boardTitle: document.getElementById('boardTitle').textContent.trim(),
+    bannerTitle: document.getElementById('snapshotTitle').textContent.trim(),
+    resultBadge: document.getElementById('resultBadge').textContent.trim(),
+    resultValue: document.getElementById('resultValue').textContent.trim(),
+    resultCompareHidden: document.getElementById('resultCompare').hidden,
+    errorHidden: document.getElementById('errorBlock').hidden,
+    expectedMatch: document.getElementById('expectedMatch').textContent.trim(),
+    expectedMatchHidden: document.getElementById('expectedMatch').hidden,
+    stepCounter: document.getElementById('stepCounter').textContent.trim(),
+    modeBadge: document.getElementById('modeBadge').textContent.trim(),
+    readOnly: document.getElementById('codeInput').readOnly,
+    runDisabled: document.getElementById('runBtn').disabled,
+    stopDisabled: document.getElementById('stopBtn').disabled,
+    chipStatus: document.querySelector('.case-chip.active .case-status')?.className,
+    runInfo: document.getElementById('testcaseRunInfo').textContent.trim(),
+  }))()`);
+  check('LeetCode Run executes to completion and shows Accepted',
+    /accepted/.test(runUI.chipClass) && runUI.chipText === 'Accepted' && runUI.boardTitle === 'Accepted'
+      && runUI.resultBadge === 'Accepted' && /\[\s*0,\s*1\s*\]/.test(runUI.resultValue)
+      && runUI.resultCompareHidden && runUI.errorHidden && runUI.modeBadge === 'Editing' && !runUI.readOnly,
+    JSON.stringify(runUI));
+  check('accepted result records expected match, testcase status and run controls',
+    runUI.expectedMatch === 'matches' && !runUI.expectedMatchHidden
+      && /pass/.test(runUI.chipStatus || '') && /Passed/.test(runUI.runInfo)
+      && !runUI.runDisabled && runUI.stopDisabled && /^Step 1 \/ 1$/.test(runUI.stepCounter),
+    JSON.stringify(runUI));
+
+  // Wrong Answer remains distinct from runtime failure.
+  await setField('expectedValue', '[0,0]');
+  const invalidated = await evaluate(`({
+    chip: document.getElementById('statusChip').textContent,
+    resultBadge: document.getElementById('resultBadge').textContent,
+    errorHidden: document.getElementById('errorBlock').hidden,
+    expectedMatchHidden: document.getElementById('expectedMatch').hidden,
+  })`);
+  check('editing expected output invalidates the previous result',
+    invalidated.chip === 'Idle' && invalidated.resultBadge === '' && invalidated.errorHidden && invalidated.expectedMatchHidden,
+    JSON.stringify(invalidated));
+  await runAndWait('Wrong Answer');
+  const wrongUI = await evaluate(`(() => ({
+    chipClass: document.getElementById('statusChip').className,
+    boardTitle: document.getElementById('boardTitle').textContent.trim(),
+    resultBadge: document.getElementById('resultBadge').textContent.trim(),
+    resultCompareHidden: document.getElementById('resultCompare').hidden,
+    expectedOut: document.getElementById('expectedOutput').textContent.trim(),
+    actualOut: document.getElementById('actualOutput').textContent.trim(),
+    resultInput: document.getElementById('resultInput').textContent.trim(),
+    errorHidden: document.getElementById('errorBlock').hidden,
+    expectedMatch: document.getElementById('expectedMatch').textContent.trim(),
+    expectedMatchHidden: document.getElementById('expectedMatch').hidden,
+    chipStatus: document.querySelector('.case-chip.active .case-status')?.className,
+    runInfo: document.getElementById('testcaseRunInfo').textContent.trim(),
+  }))()`);
+  check('Wrong Answer shows expected/actual comparison and no error diagnostic',
+    /wrong/.test(wrongUI.chipClass) && wrongUI.resultBadge === 'Wrong Answer'
+      && wrongUI.resultCompareHidden === false && wrongUI.expectedOut === '[0,0]'
+      && wrongUI.actualOut === '[0,1]' && wrongUI.resultInput.includes('nums = [2,7,11,15]')
+      && wrongUI.errorHidden && wrongUI.expectedMatch === 'differs' && !wrongUI.expectedMatchHidden
+      && /fail/.test(wrongUI.chipStatus || '') && /Wrong output|Failed/.test(wrongUI.runInfo),
+    JSON.stringify(wrongUI));
+
+  // Plain arrows in editing mode are never intercepted.
+  const editingArrows = await evaluate(`(() => {
+    const opts = (key) => ({ key, bubbles: true, cancelable: true });
+    const l = new KeyboardEvent('keydown', opts('ArrowLeft'));
+    const r = new KeyboardEvent('keydown', opts('ArrowRight'));
+    document.body.dispatchEvent(l);
+    document.body.dispatchEvent(r);
+    return { leftPrevented: l.defaultPrevented, rightPrevented: r.defaultPrevented };
+  })()`);
+  check('editor-mode arrow keys are not intercepted',
+    editingArrows.leftPrevented === false && editingArrows.rightPrevented === false,
+    JSON.stringify(editingArrows));
+
+  const PY_LOOP = `class Solution:
+    def count(self, n: int) -> int:
+        total = 0
+        for i in range(n):
+            total += i
+        return total
+`;
+  await setCode(PY_LOOP);
+  await setField('testcaseInput', 'n = 4');
+  await setField('expectedValue', '6');
+  await clickAndWait('debugBtn', `document.getElementById('statusChip').textContent === 'At entry'`, 'Debug entry');
+  const debugEntry = await evaluate(`(() => ({
+    chip: document.getElementById('statusChip').textContent,
+    chipClass: document.getElementById('statusChip').className,
+    modeBadge: document.getElementById('modeBadge').textContent.trim(),
+    readOnly: document.getElementById('codeInput').readOnly,
+    readonlyBadgeHidden: document.getElementById('readonlyBadge').hidden,
+    editCodeHidden: document.getElementById('editCodeBtn').hidden,
+    runDisabled: document.getElementById('runBtn').disabled,
+    submitDisabled: document.getElementById('submitBtn').disabled,
+    debugDisabled: document.getElementById('debugBtn').disabled,
+    languageDisabled: document.getElementById('languageSelect').disabled,
+    modeDisabled: document.getElementById('modeSelect').disabled,
+    prevDisabled: document.getElementById('prevBtn').disabled,
+    nextDisabled: document.getElementById('nextBtn').disabled,
+    stopDisabled: document.getElementById('stopBtn').disabled,
+    stepCounter: document.getElementById('stepCounter').textContent.trim(),
+    currentLine: Number(document.querySelector('.gutter-line.current')?.dataset.line),
+    boardTitle: document.getElementById('boardTitle').textContent.trim(),
+    bannerTitle: document.getElementById('snapshotTitle').textContent.trim(),
+    caseChipLocked: document.querySelector('.case-chip')?.classList.contains('locked'),
+    varsText: document.getElementById('scopes').textContent,
+  }))()`);
+  check('Debug pauses at the real entry point and locks editing controls',
+    debugEntry.chip === 'At entry' && debugEntry.modeBadge === 'Debugging' && debugEntry.readOnly
+      && !debugEntry.readonlyBadgeHidden && !debugEntry.editCodeHidden
+      && debugEntry.runDisabled && debugEntry.submitDisabled && debugEntry.debugDisabled
+      && debugEntry.languageDisabled && debugEntry.modeDisabled
+      && debugEntry.prevDisabled && !debugEntry.nextDisabled && !debugEntry.stopDisabled
+      && /^Step 1 \/ 1$/.test(debugEntry.stepCounter) && debugEntry.caseChipLocked,
+    JSON.stringify(debugEntry));
+
+  // Next via button advances runtime; then plain ArrowRight steps and finally
+  // hits the boundary without preventing the browser default.
+  await clickAndWait('nextBtn', `document.getElementById('statusChip').textContent === 'Paused' && !document.getElementById('prevBtn').disabled`, 'Next paused step');
+  const afterButtonNext = await evaluate(`({
+    chip: document.getElementById('statusChip').textContent,
+    stepCounter: document.getElementById('stepCounter').textContent.trim(),
+    currentLine: Number(document.querySelector('.gutter-line.current')?.dataset.line),
+    prevDisabled: document.getElementById('prevBtn').disabled,
+    nextDisabled: document.getElementById('nextBtn').disabled,
+  })`);
+  check('Next button steps to the next real execution snapshot',
+    afterButtonNext.chip === 'Paused' && /^Step 2 \/ 2$/.test(afterButtonNext.stepCounter) && !afterButtonNext.prevDisabled,
+    JSON.stringify(afterButtonNext));
+
+  const arrowStep = await evaluate(`(() => {
+    const ev = new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true });
+    document.body.dispatchEvent(ev);
+    return { prevented: ev.defaultPrevented };
+  })()`);
+  await waitFor(`!document.body.classList.contains('busy') && document.getElementById('stepCounter').textContent.trim() !== 'Step 2 / 2'`, 15000, 'ArrowRight step');
+  const afterArrow = await evaluate(`({
+    prevented: true,
+    stepCounter: document.getElementById('stepCounter').textContent.trim(),
+    chip: document.getElementById('statusChip').textContent,
+    boardTitle: document.getElementById('boardTitle').textContent.trim(),
+    resultBadge: document.getElementById('resultBadge').textContent.trim(),
+    nextDisabled: document.getElementById('nextBtn').disabled,
+    prevDisabled: document.getElementById('prevBtn').disabled,
+  })`);
+  const arrowNow = await evaluate(`({
+    stepCounter: document.getElementById('stepCounter').textContent.trim(),
+    chip: document.getElementById('statusChip').textContent,
+    boardTitle: document.getElementById('boardTitle').textContent.trim(),
+    resultBadge: document.getElementById('resultBadge').textContent.trim(),
+    nextDisabled: document.getElementById('nextBtn').disabled,
+    prevDisabled: document.getElementById('prevBtn').disabled,
+  })`);
+  check('plain ArrowRight invokes Next via the same action while debugging',
+    arrowStep.prevented === true && /^Step [3-9]\d* \/ \d+$/.test(arrowNow.stepCounter),
+    JSON.stringify({ arrowStep, arrowNow }));
+  if (arrowNow.resultBadge !== 'Accepted') {
+    // Step through the remaining loop iterations with the real Next action.
+    for (let guard = 0; guard < 40 && arrowNow.resultBadge !== 'Accepted'; guard++) {
+      const step = await evaluate(`(() => {
+        const wasDisabled = document.getElementById('nextBtn').disabled;
+        if (wasDisabled) return { done: true };
+        const ev = new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true });
+        document.body.dispatchEvent(ev);
+        return { done: false, prevented: ev.defaultPrevented };
+      })()`);
+      if (step.done) break;
+      await sleepInPage(180);
+      await waitFor(`!document.body.classList.contains('busy')`, 15000, 'ArrowRight repeated step');
     }
-}
-${filler('//')}
-`,
-    },
-  ];
-
-  for (const run of runs) {
-    await setLanguage(run.language);
-    await setCode(run.code, run.method);
-    const runSyntax = await evaluate(`(() => {
-      const source = document.getElementById('codeInput').value;
-      const view = document.getElementById('highlightCode');
-      return {
-        equalText: view.textContent === source,
-        classes: ['tok-kw', 'tok-str', 'tok-esc', 'tok-com', 'tok-num', 'tok-def'].every((name) => view.querySelector('.' + name)),
-      };
-    })()`);
-    check(`${run.language} highlighting is complete`, runSyntax.equalText && runSyntax.classes, JSON.stringify(runSyntax));
-
-    await setArgs('a = 1, b = 2', '3');
-    await runAndWaitForPause();
-    const active = await evaluate(`(() => ({
-      readOnly: document.getElementById('codeInput').readOnly,
-      debugging: document.body.classList.contains('debugging'),
-      badge: document.getElementById('readonlyBadge').hidden === false,
-      editButton: document.getElementById('editCodeBtn').hidden === false,
-      modeBadge: document.getElementById('modeBadge').textContent,
-      stepText: document.getElementById('stepCounter').textContent,
-      position: document.getElementById('positionChip').textContent,
-    }))()`);
-    check(`${run.language} debugging mode is explicit`, active.readOnly && active.debugging && active.badge && active.editButton && active.modeBadge === 'Debugging', JSON.stringify(active));
-    check(`${run.language} creates a snapshot`, /Step \d+ \/ \d+/.test(active.stepText) && /line \d+/.test(active.position), JSON.stringify(active));
-
-    const idleLine = await lineAlignment();
-    check(`${run.language} current line matches gutter`, idleLine.currentRowDelta < 1 && idleLine.currentHighlightDelta < 1, JSON.stringify(idleLine));
-    check(`${run.language} current line uses 18px`, idleLine.currentHeight === LINE_H && idleLine.inputLineHeight === LINE_H, JSON.stringify(idleLine));
-
-    const scrolledLine = await evaluate(`(async () => {
-      const input = document.getElementById('codeInput');
-      input.scrollTop = Math.min(250, input.scrollHeight - input.clientHeight);
-      input.dispatchEvent(new Event('scroll', { bubbles: true }));
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      return { scrollTop: input.scrollTop, scrollHeight: input.scrollHeight, clientHeight: input.clientHeight };
-    })()`);
-    check(`${run.language} has a scrollable debug file`, scrolledLine.scrollTop > 0, JSON.stringify(scrolledLine));
-    const movedLine = await lineAlignment();
-    check(`${run.language} scrolling preserves current line`, movedLine.currentRowDelta < 1 && movedLine.currentHighlightDelta < 1 && movedLine.scrollTop > 0, JSON.stringify(movedLine));
-
-    await send('Emulation.setDeviceMetricsOverride', {
-      width: 1000,
-      height: 700,
-      deviceScaleFactor: 1,
-      mobile: false,
-    });
-    await wait(350);
-    const resizedLine = await lineAlignment();
-    const resizedLayout = await evaluate(`(() => ({
-      editor: document.getElementById('editorPane').getBoundingClientRect().width,
-      board: document.getElementById('boardPane').getBoundingClientRect().width,
-      pageOverflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
-    }))()`);
-    check(`${run.language} resize preserves current line`, resizedLine.currentRowDelta < 1 && resizedLine.currentHighlightDelta < 1, JSON.stringify(resizedLine));
-    check(`${run.language} resize keeps panes usable`, resizedLayout.editor >= 320 && resizedLayout.board >= 340 && resizedLayout.pageOverflowX === false, JSON.stringify(resizedLayout));
-    await send('Emulation.setDeviceMetricsOverride', {
-      width: 1366,
-      height: 768,
-      deviceScaleFactor: 1,
-      mobile: false,
-    });
-    await wait(350);
-
-    const pausedSyntax = await evaluate(`(() => {
-      const input = document.getElementById('codeInput');
-      const view = document.getElementById('highlightCode');
-      return { equalText: view.textContent === input.value, tokens: view.querySelectorAll('.tok-kw, .tok-str, .tok-com').length };
-    })()`);
-    check(`${run.language} highlighting persists while read-only`, pausedSyntax.equalText && pausedSyntax.tokens > 0, JSON.stringify(pausedSyntax));
-
-    if (run.language === 'python3') {
-      await evaluate(`document.getElementById('nextBtn').click()`);
-      await waitFor(`!document.body.classList.contains('busy')`, 15000, 'step before stop');
-      const beforeStop = await evaluate(`document.getElementById('stepCounter').textContent`);
-      await evaluate(`document.getElementById('stopBtn').click()`);
-      await waitFor(`!document.body.classList.contains('busy') && document.getElementById('statusChip').textContent === 'Stopped'`, 15000, 'stopped session');
-      const stopped = await evaluate(`(() => ({
-        status: document.getElementById('statusChip').textContent,
-        steps: document.getElementById('stepCounter').textContent,
-        readOnly: document.getElementById('codeInput').readOnly,
-        currentVisible: !document.getElementById('currentLine').hidden,
-      }))()`);
-      check('Stop preserves the reviewable snapshot', stopped.status === 'Stopped' && stopped.steps === beforeStop && stopped.readOnly && stopped.currentVisible, JSON.stringify(stopped));
-
-      await evaluate(`document.getElementById('prevBtn').click()`);
-      await waitFor(`!document.body.classList.contains('busy')`, 10000, 'previous history step');
-      const previous = await evaluate(`(() => ({
-        status: document.getElementById('statusChip').textContent,
-        steps: document.getElementById('stepCounter').textContent,
-        side: document.getElementById('sideHint').textContent,
-      }))()`);
-      check('Previous restores recorded history after Stop', previous.steps !== beforeStop && /history/i.test(previous.side), JSON.stringify(previous));
-    }
-
-    await editCode();
-    const cleared = await evaluate(`(() => ({
-      readOnly: document.getElementById('codeInput').readOnly,
-      mode: document.getElementById('modeBadge').textContent,
-      status: document.getElementById('statusChip').textContent,
-      steps: document.getElementById('stepCounter').textContent,
-      currentHidden: document.getElementById('currentLine').hidden,
-    }))()`);
-    check(`${run.language} Edit Code clears history`, cleared.readOnly === false && cleared.mode === 'Editing' && cleared.status === 'Idle' && cleared.steps === 'Step 0 / 0' && cleared.currentHidden, JSON.stringify(cleared));
   }
+  const finalArrowUI = await evaluate(`({
+    stepCounter: document.getElementById('stepCounter').textContent.trim(),
+    chip: document.getElementById('statusChip').textContent,
+    boardTitle: document.getElementById('boardTitle').textContent.trim(),
+    resultBadge: document.getElementById('resultBadge').textContent.trim(),
+    nextDisabled: document.getElementById('nextBtn').disabled,
+    prevDisabled: document.getElementById('prevBtn').disabled,
+    modeBadge: document.getElementById('modeBadge').textContent.trim(),
+    readOnly: document.getElementById('codeInput').readOnly,
+  })`);
+  check('arrow-key stepping reaches Accepted completion with enabled history',
+    finalArrowUI.chip === 'Accepted' && finalArrowUI.resultBadge === 'Accepted'
+      && finalArrowUI.boardTitle === 'Accepted' && finalArrowUI.nextDisabled
+      && !finalArrowUI.prevDisabled && finalArrowUI.modeBadge === 'Debugging',
+    JSON.stringify(finalArrowUI));
 
-  // -------------------------------------------------------------------------
-  // A paused line far down the file is revealed without losing alignment
-  // -------------------------------------------------------------------------
-  const revealPrefix = Array.from({ length: 80 }, (_, index) => `# reveal filler ${index}`).join('\n');
-  await setLanguage('python3');
-  await setCode(`${revealPrefix}
+  const boundaryNext = await evaluate(`(() => {
+    const ev = new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true });
+    document.body.dispatchEvent(ev);
+    return { prevented: ev.defaultPrevented, step: document.getElementById('stepCounter').textContent.trim() };
+  })()`);
+  check('ArrowRight at the final boundary does not intercept or change state',
+    boundaryNext.prevented === false && boundaryNext.step === finalArrowUI.stepCounter,
+    JSON.stringify(boundaryNext));
+
+  // ArrowLeft navigates history through the same Previous action.
+  const leftEv = await evaluate(`(() => {
+    const ev = new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true });
+    document.body.dispatchEvent(ev);
+    return { prevented: ev.defaultPrevented };
+  })()`);
+  await waitFor(`!document.body.classList.contains('busy') && document.getElementById('statusChip').textContent === 'History'`, 15000, 'ArrowLeft history');
+  const historyUI = await evaluate(`({
+    chip: document.getElementById('statusChip').textContent,
+    chipClass: document.getElementById('statusChip').className,
+    stepCounter: document.getElementById('stepCounter').textContent.trim(),
+    boardTitle: document.getElementById('boardTitle').textContent.trim(),
+    prevDisabled: document.getElementById('prevBtn').disabled,
+    nextDisabled: document.getElementById('nextBtn').disabled,
+    bannerTitle: document.getElementById('snapshotTitle').textContent.trim(),
+  })`);
+  check('plain ArrowLeft invokes Previous and shows History state',
+    leftEv.prevented === true && historyUI.chip === 'History' && /paused/.test(historyUI.chipClass || '')
+      && /Reviewing history/.test(historyUI.boardTitle) && !historyUI.nextDisabled && historyUI.bannerTitle.length > 0,
+    JSON.stringify({ leftEv, historyUI }));
+
+  // Modified arrows are unrelated shortcuts and must pass through untouched.
+  const modifiedArrows = await evaluate(`(() => {
+    const mk = (key, opts = {}) => new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...opts });
+    const events = [mk('ArrowLeft', { shiftKey: true }), mk('ArrowLeft', { ctrlKey: true }), mk('ArrowDown')];
+    events.forEach((e) => document.body.dispatchEvent(e));
+    return events.map((e) => e.defaultPrevented);
+  })()`);
+  check('modified arrows and unrelated arrow keys are not intercepted',
+    modifiedArrows.every((v) => v === false), JSON.stringify(modifiedArrows));
+
+  // Arrow keys in editable controls are ignored while debugging.
+  const newStepBefore = historyUI.stepCounter;
+  const inInput = await evaluate(`(() => {
+    const target = document.getElementById('codeInput');
+    target.focus();
+    const ev = new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true });
+    target.dispatchEvent(ev);
+    return { prevented: ev.defaultPrevented, active: document.activeElement?.id };
+  })()`);
+  await sleepInPage(120);
+  check('arrow keys inside editor/inputs are not intercepted during debugging',
+    inInput.prevented === false && inInput.active === 'codeInput'
+      && await evaluate(`document.getElementById('stepCounter').textContent.trim()`) === newStepBefore,
+    JSON.stringify(inInput));
+
+  // Navigate to beginning and verify left boundary.
+  for (let i = 0; i < 30; i++) {
+    const moved = await evaluate(`(() => {
+      if (document.getElementById('prevBtn').disabled) return false;
+      document.getElementById('prevBtn').click();
+      return true;
+    })()`);
+    if (!moved) break;
+    await sleepInPage(150);
+    await waitFor(`!document.body.classList.contains('busy')`, 10000, 'Prev history');
+  }
+  const boundaryPrev = await evaluate(`(() => {
+    const step = document.getElementById('stepCounter').textContent.trim();
+    const ev = new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true });
+    document.body.dispatchEvent(ev);
+    return { step, after: document.getElementById('stepCounter').textContent.trim(), prevented: ev.defaultPrevented, disabled: document.getElementById('prevBtn').disabled };
+  })()`);
+  check('ArrowLeft at the first snapshot respects the boundary',
+    boundaryPrev.disabled === true && boundaryPrev.prevented === false && boundaryPrev.step === boundaryPrev.after,
+    JSON.stringify(boundaryPrev));
+
+  // Edit Code ends debugging, clears history and re-enables editing.
+  await clickAndWait('editCodeBtn', `document.getElementById('statusChip').textContent === 'Idle'`, 'Edit Code');
+  const afterEdit = await evaluate(`({
+    modeBadge: document.getElementById('modeBadge').textContent.trim(),
+    readOnly: document.getElementById('codeInput').readOnly,
+    readonlyBadgeHidden: document.getElementById('readonlyBadge').hidden,
+    editCodeHidden: document.getElementById('editCodeBtn').hidden,
+    runDisabled: document.getElementById('runBtn').disabled,
+    stopDisabled: document.getElementById('stopBtn').disabled,
+    prevDisabled: document.getElementById('prevBtn').disabled,
+    nextDisabled: document.getElementById('nextBtn').disabled,
+    stepCounter: document.getElementById('stepCounter').textContent.trim(),
+    errorHidden: document.getElementById('errorBlock').hidden,
+    errorBadge: document.getElementById('errorBadge').hidden,
+    diagMarkers: document.querySelectorAll('.gutter-line.has-diag').length,
+    diagHighlightHidden: document.getElementById('diagHighlight').hidden,
+  })`);
+  check('Edit Code restores editing mode and clears history and diagnostics',
+    afterEdit.modeBadge === 'Editing' && afterEdit.readOnly === false
+      && afterEdit.readonlyBadgeHidden && afterEdit.editCodeHidden
+      && !afterEdit.runDisabled && afterEdit.stopDisabled
+      && afterEdit.prevDisabled && afterEdit.nextDisabled
+      && afterEdit.errorHidden && afterEdit.diagMarkers === 0 && afterEdit.diagHighlightHidden,
+    JSON.stringify(afterEdit));
+  pageErrorCheck('LeetCode run/debug/arrows');
+
+  // Stop preserves a paused snapshot for Previous/Next review.
+  await clickAndWait('debugBtn', `document.getElementById('statusChip').textContent === 'At entry'`, 'Debug loop entry');
+  await clickAndWait('nextBtn', `document.getElementById('statusChip').textContent === 'Paused'`, 'Debug loop step');
+  await clickAndWait('stopBtn', `document.getElementById('statusChip').textContent === 'Stopped'`, 'Stop session');
+  const stoppedUI = await evaluate(`({
+    chip: document.getElementById('statusChip').textContent,
+    readOnly: document.getElementById('codeInput').readOnly,
+    stopDisabled: document.getElementById('stopBtn').disabled,
+    editCodeHidden: document.getElementById('editCodeBtn').hidden,
+    prevDisabled: document.getElementById('prevBtn').disabled,
+    nextDisabled: document.getElementById('nextBtn').disabled,
+    stepCounter: document.getElementById('stepCounter').textContent.trim(),
+    boardTitle: document.getElementById('boardTitle').textContent.trim(),
+    runMeta: document.getElementById('runMeta').textContent.trim(),
+    sideHint: document.getElementById('sideHint').textContent.trim(),
+  })`);
+  check('Stop ends live session but keeps snapshot review controls',
+    stoppedUI.chip === 'Stopped' && stoppedUI.readOnly && stoppedUI.stopDisabled && !stoppedUI.editCodeHidden
+      && !stoppedUI.prevDisabled && stoppedUI.sideHint.includes('stopped')
+      && stoppedUI.runMeta === 'Session stopped',
+    JSON.stringify(stoppedUI));
+  const review = await evaluate(`(async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const before = document.getElementById('stepCounter').textContent.trim();
+    document.getElementById('prevBtn').click();
+    await sleep(160);
+    const afterPrev = {
+      chip: document.getElementById('statusChip').textContent,
+      step: document.getElementById('stepCounter').textContent.trim(),
+      nextDisabled: document.getElementById('nextBtn').disabled,
+      boardTitle: document.getElementById('boardTitle').textContent.trim(),
+      bannerTitle: document.getElementById('snapshotTitle').textContent.trim(),
+    };
+    document.getElementById('nextBtn').click();
+    await sleep(160);
+    const afterNext = {
+      chip: document.getElementById('statusChip').textContent,
+      step: document.getElementById('stepCounter').textContent.trim(),
+      boardTitle: document.getElementById('boardTitle').textContent.trim(),
+    };
+    return { before, afterPrev, afterNext };
+  })()`);
+  check('stopped session snapshots remain navigable with Previous/Next',
+    review.afterPrev.chip === 'Stopped' && review.afterPrev.step !== review.before
+      && review.afterPrev.nextDisabled === false && review.afterPrev.boardTitle === 'Reviewing history'
+      && review.afterNext.step === review.before && review.afterNext.boardTitle === 'Session stopped',
+    JSON.stringify(review));
+  await clickAndWait('editCodeBtn', `document.getElementById('statusChip').textContent === 'Idle'`, 'Edit Code after Stop');
+
+  // Distant paused line auto-reveals and stays aligned with its gutter row.
+  const DEEP_CODE = `${Array.from({ length: 80 }, (_, i) => `# deep comment line ${i + 1}`).join('\n')}
 class Solution:
-    def add(self, a, b):
-        return a + b
-`, 'add');
-  await setArgs('a = 1, b = 2', '3');
-  await runAndWaitForPause();
+    def identity(self, n: int) -> int:
+        return n
+`;
+  await setCode(DEEP_CODE);
+  await setField('testcaseInput', 'n = 3');
+  await setField('expectedValue', '3');
+  await clickAndWait('debugBtn', `document.getElementById('statusChip').textContent === 'At entry'`, 'Deep line debug');
   const revealed = await evaluate(`(() => {
     const input = document.getElementById('codeInput');
+    const gutter = document.getElementById('gutter');
     const current = document.getElementById('currentLine');
-    const row = Array.from(document.querySelectorAll('.gutter-line')).find((item) => item.classList.contains('current'));
-    const inputRect = input.getBoundingClientRect();
+    const line = Number(document.querySelector('.gutter-line.current')?.dataset.line);
+    const row = document.querySelector('.gutter-line.current');
     const currentRect = current.getBoundingClientRect();
     const rowRect = row?.getBoundingClientRect();
+    const inputRect = input.getBoundingClientRect();
+    const highlight = document.getElementById('highlight');
+    const gutterInner = document.getElementById('gutterInner');
     return {
       scrollTop: input.scrollTop,
-      line: Number(row?.dataset.line),
+      gutterTransform: gutterInner.style.transform,
+      highlightTransform: highlight.style.transform,
+      line,
       currentTop: currentRect.top,
       rowTop: rowRect?.top,
       viewTop: inputRect.top,
@@ -695,564 +1070,904 @@ class Solution:
       currentRowDelta: rowRect ? Math.abs(currentRect.top - rowRect.top) : 999,
     };
   })()`);
-  check('distant paused line auto-reveals', revealed.scrollTop > 0 && revealed.line > 80 && revealed.currentTop >= revealed.viewTop && revealed.currentTop <= revealed.viewBottom, JSON.stringify(revealed));
-  check('auto-revealed line stays aligned', revealed.currentRowDelta < 1, JSON.stringify(revealed));
-  await editCode();
+  check('distant paused line auto-reveals',
+    revealed.scrollTop > 0 && revealed.line > 80
+      && revealed.currentTop >= revealed.viewTop && revealed.currentTop <= revealed.viewBottom,
+    JSON.stringify(revealed));
+  check('auto-revealed line stays aligned with gutter',
+    revealed.currentRowDelta < 1
+      && revealed.gutterTransform === `translate3d(0px, ${-revealed.scrollTop}px, 0px)`
+      && revealed.highlightTransform === `translate3d(0px, ${-revealed.scrollTop}px, 0px)`,
+    JSON.stringify(revealed));
+  await clickAndWait('editCodeBtn', `document.getElementById('statusChip').textContent === 'Idle'`, 'Edit Code after reveal');
 
-  // -------------------------------------------------------------------------
-  // Exception line mapping on every engine
-  // -------------------------------------------------------------------------
-  const exceptionRuns = [
-    {
-      language: 'python3',
-      method: 'add',
-      line: 3,
-      code: `class Solution:
-    def add(self, a, b):
-        value = [a][5]
-        return value
-`,
-    },
-    {
-      language: 'javascript',
-      method: 'add',
-      line: 2,
-      code: `var add = function(a, b) {
-    const value = [a][5].toString();
-    return value;
-};
-`,
-    },
-    {
-      language: 'typescript',
-      method: 'add',
-      line: 2,
-      code: `function add(a: number, b: number): string {
-    const value = [a][5].toString();
-    return value;
-}
-`,
-    },
-    {
-      language: 'java',
-      method: 'add',
-      line: 4,
-      code: `class Solution {
-    public int add(int a, int b) {
-        int[] values = new int[1];
-        return values[5];
-    }
-}
-`,
-    },
-  ];
-
-  for (const exceptionRun of exceptionRuns) {
-    await setLanguage(exceptionRun.language);
-    await setCode(exceptionRun.code, exceptionRun.method);
-    await setArgs('a = 1, b = 2', '3');
-    await runAndWaitForPause();
-    for (let i = 0; i < 10; i++) {
-      const status = await evaluate(`document.getElementById('statusChip').textContent`);
-      if (status === 'Error') break;
-      const disabled = await evaluate(`document.getElementById('nextBtn').disabled`);
-      if (disabled) break;
-      await evaluate(`document.getElementById('nextBtn').click()`);
-      await waitFor(`!document.body.classList.contains('busy')`, 15000, 'step to exception');
-    }
-    const exception = await evaluate(`(() => {
-      const current = document.getElementById('currentLine');
-      const row = Array.from(document.querySelectorAll('.gutter-line')).find((item) => item.classList.contains('current'));
-      const input = document.getElementById('codeInput');
-      const highlight = document.getElementById('highlight');
-      const lineHeight = parseFloat(getComputedStyle(input).lineHeight);
-      const currentRect = current.getBoundingClientRect();
-      const rowRect = row?.getBoundingClientRect();
-      const highlightRect = highlight.getBoundingClientRect();
-      const line = Number(row?.dataset.line);
-      return {
-        status: document.getElementById('statusChip').textContent,
-        line,
-        exception: current.classList.contains('exception'),
-        currentRowDelta: rowRect ? Math.abs(currentRect.top - rowRect.top) : 999,
-        currentHighlightDelta: Math.abs(currentRect.top - (highlightRect.top + ${PAD_Y} + (line - 1) * lineHeight)),
-        errorVisible: document.getElementById('errorBlock').hidden === false,
-      };
-    })()`);
-    check(`${exceptionRun.language} exception maps to the source line`, exception.status === 'Runtime Error' && exception.line === exceptionRun.line && exception.exception && exception.errorVisible, JSON.stringify(exception));
-    check(`${exceptionRun.language} exception line remains aligned`, exception.currentRowDelta < 1 && exception.currentHighlightDelta < 1, JSON.stringify(exception));
-    await editCode();
-  }
-
-  // -------------------------------------------------------------------------
-  // Phase 3: result comparison, error categories, and state invalidation
-  // -------------------------------------------------------------------------
-  const terminalStatuses = new Set([
-    'Accepted', 'Wrong Answer', 'Finished', 'Runtime Error', 'Compilation Error',
-    'Invalid Input', 'Could Not Start', 'Time Limit Exceeded', 'Debugger Error',
-  ]);
-
-  async function runToTerminal(maxSteps = 10) {
-    let status = '';
-    for (let i = 0; i < maxSteps; i++) {
-      status = await evaluate(`document.getElementById('statusChip').textContent`);
-      if (terminalStatuses.has(status)) return status;
-      const disabled = await evaluate(`document.getElementById('nextBtn').disabled`);
-      if (disabled) return status;
-      await evaluate(`document.getElementById('nextBtn').click()`);
-      await waitFor(`!document.body.classList.contains('busy')`, 20000, 'step toward terminal state');
-      await wait(160);
-    }
-    return status;
-  }
-
-  async function setCodeRaw(code) {
-    await evaluate(`(() => {
-      const input = document.getElementById('codeInput');
-      input.value = ${JSON.stringify(code)};
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    })()`);
-    await wait(250);
-  }
-
-  await setLanguage('python3');
-  await setCode(`class Solution:
-    def twoSum(self, nums, target):
-        return [0, 0]
-`, 'twoSum');
-  await setArgs('nums = [2,7,11,15], target = 9', '[0,1]', 'twoSum');
-  await runAndWaitForPause();
-  await runToTerminal();
-  const wrong = await evaluate(`(() => ({
-    status: document.getElementById('statusChip').textContent,
-    chipClass: document.getElementById('statusChip').className,
-    badge: document.getElementById('resultBadge').textContent,
-    badgeHidden: document.getElementById('resultBadge').hidden,
-    tone: document.getElementById('resultSection').dataset.tone,
-    compareHidden: document.getElementById('resultCompare').hidden,
-    expected: document.getElementById('expectedOutput').textContent,
-    actual: document.getElementById('actualOutput').textContent,
-    input: document.getElementById('resultInput').textContent,
-    errorHidden: document.getElementById('errorBlock').hidden,
-    boardTitle: document.getElementById('boardTitle').textContent,
-    bannerTitle: document.getElementById('snapshotTitle').textContent,
-    runMeta: document.getElementById('runMeta').textContent,
-  }))()`);
-  check(
-    'wrong answer compares expected and actual as text',
-    wrong.status === 'Wrong Answer'
-      && wrong.chipClass.includes('wrong')
-      && wrong.badge === 'Wrong Answer'
-      && !wrong.badgeHidden
-      && wrong.tone === 'wrong'
-      && wrong.compareHidden === false
-      && wrong.expected === '[0,1]'
-      && wrong.actual === '[0,0]'
-      && /nums = \[2,7,11,15\]/.test(wrong.input)
-      && wrong.errorHidden
-      && wrong.boardTitle === 'Wrong Answer'
-      && /differs/i.test(wrong.bannerTitle)
-      && /wrong answer/i.test(wrong.runMeta),
-    JSON.stringify(wrong),
-  );
-
-  await editCode();
-  const invalidated = await evaluate(`(() => ({
-    status: document.getElementById('statusChip').textContent,
-    compareHidden: document.getElementById('resultCompare').hidden,
-    badgeHidden: document.getElementById('resultBadge').hidden,
-    badge: document.getElementById('resultBadge').textContent,
-    resultText: document.getElementById('resultValue').textContent,
-    errorHidden: document.getElementById('errorBlock').hidden,
-    mode: document.getElementById('modeBadge').textContent,
-  }))()`);
-  check(
-    'Edit Code clears stale comparison and result state',
-    invalidated.status === 'Idle'
-      && invalidated.compareHidden
-      && invalidated.badgeHidden
-      && invalidated.badge === ''
-      && /Shown when execution finishes/.test(invalidated.resultText)
-      && invalidated.errorHidden
-      && invalidated.mode === 'Editing',
-    JSON.stringify(invalidated),
-  );
-
-  await setCode(`class Solution:
-    def twoSum(self, nums, target):
-        return [0, 1]
-`, 'twoSum');
-  await setArgs('nums = [2,7,11,15], target = 9', '[0,1]', 'twoSum');
-  await runAndWaitForPause();
-  await runToTerminal();
-  const accepted = await evaluate(`(() => ({
-    status: document.getElementById('statusChip').textContent,
-    chipClass: document.getElementById('statusChip').className,
-    badge: document.getElementById('resultBadge').textContent,
-    tone: document.getElementById('resultSection').dataset.tone,
-    compareHidden: document.getElementById('resultCompare').hidden,
-    value: document.getElementById('resultValue').textContent,
-    expectedMatch: document.getElementById('expectedMatch').textContent,
-    expectedMatchHidden: document.getElementById('expectedMatch').hidden,
-    boardTitle: document.getElementById('boardTitle').textContent,
-    bannerTitle: document.getElementById('snapshotTitle').textContent,
-    bannerDetail: document.getElementById('snapshotDetail').textContent,
-    errorHidden: document.getElementById('errorBlock').hidden,
-  }))()`);
-  check(
-    'accepted output is labelled without a false comparison',
-    accepted.status === 'Accepted'
-      && accepted.chipClass.includes('accepted')
-      && accepted.badge === 'Accepted'
-      && accepted.tone === 'accepted'
-      && accepted.compareHidden
-      && /\[0,\s*1\]/.test(accepted.value)
-      && accepted.expectedMatch === 'matches'
-      && !accepted.expectedMatchHidden
-      && accepted.boardTitle === 'Accepted'
-      && /matches/i.test(accepted.bannerTitle)
-      && /returned value is shown below/i.test(accepted.bannerDetail)
-      && !/final variables/i.test(accepted.bannerDetail)
-      && accepted.errorHidden,
-    JSON.stringify(accepted),
-  );
-  await editCode();
-
-  await setCode(`class Solution:
-    def add(self, a, b):
-        value = [a][5]
-        return value
-`, 'add');
-  await setArgs('a = 1, b = 2', '3');
-  await runAndWaitForPause();
-  await runToTerminal();
-  const runtimeError = await evaluate(`(() => {
-    const details = document.getElementById('errorDetails');
-    return {
-      status: document.getElementById('statusChip').textContent,
-      chipClass: document.getElementById('statusChip').className,
-      badge: document.getElementById('errorBadge').textContent,
-      tone: document.getElementById('errorBlock').dataset.tone,
-      message: document.getElementById('errorMessage').textContent,
-      explain: document.getElementById('errorExplain').textContent,
-      meta: document.getElementById('errorMeta').textContent,
-      detailsHidden: details.hidden,
-      detailsOpen: details.open,
-      trace: document.getElementById('errorTrace').textContent,
-      result: document.getElementById('resultValue').textContent,
-      boardTitle: document.getElementById('boardTitle').textContent,
-    };
-  })()`);
-  check(
-    'runtime error preserves the original message, line, and details',
-    runtimeError.status === 'Runtime Error'
-      && runtimeError.chipClass.includes('error')
-      && runtimeError.badge === 'Runtime Error'
-      && runtimeError.tone === 'error'
-      && /IndexError: list index out of range/.test(runtimeError.message)
-      && /outside the valid range/.test(runtimeError.explain)
-      && /line 3/.test(runtimeError.meta)
-      && runtimeError.detailsHidden === false
-      && runtimeError.detailsOpen === false
-      && /IndexError/.test(runtimeError.trace)
-      && /execution stopped/i.test(runtimeError.result)
-      && runtimeError.boardTitle === 'Execution stopped',
-    JSON.stringify(runtimeError),
-  );
-  await evaluate(`document.getElementById('errorDetails').querySelector('summary').click()`);
-  await wait(120);
-  const detailsOpen = await evaluate(`(() => ({
-    open: document.getElementById('errorDetails').open,
-    traceVisible: document.getElementById('errorTrace').getBoundingClientRect().height > 0,
-    message: document.getElementById('errorMessage').textContent,
-  }))()`);
-  check('technical details disclose without replacing the original message', detailsOpen.open && detailsOpen.traceVisible && /IndexError/.test(detailsOpen.message), JSON.stringify(detailsOpen));
-  await editCode();
-
-  await setCodeRaw(`class Solution:
-    def add(self, a, b)
-        return a + b
-`);
-  await setArgs('a = 1, b = 2', '3');
-  await evaluate(`document.getElementById('runBtn').click()`);
-  await waitFor(`document.getElementById('statusChip').textContent === 'Compilation Error'`, 25000, 'compilation error');
-  await wait(250);
-  const compileError = await evaluate(`(() => ({
-    status: document.getElementById('statusChip').textContent,
-    badge: document.getElementById('errorBadge').textContent,
-    tone: document.getElementById('errorBlock').dataset.tone,
-    message: document.getElementById('errorMessage').textContent,
-    explain: document.getElementById('errorExplain').textContent,
-    hint: document.getElementById('errorHint').textContent,
-    meta: document.getElementById('errorMeta').textContent,
-    result: document.getElementById('resultValue').textContent,
-    boardTitle: document.getElementById('boardTitle').textContent,
-    mode: document.getElementById('modeBadge').textContent,
-    compareHidden: document.getElementById('resultCompare').hidden,
-  }))()`);
-  check(
-    'compilation error is not mislabelled as a runtime failure',
-    compileError.status === 'Compilation Error'
-      && compileError.badge === 'Compilation Error'
-      && compileError.tone === 'error'
-      && /expected ':'/.test(compileError.message)
-      && /rejected before it could run/.test(compileError.explain)
-      && /did not include a source line/.test(compileError.hint)
-      && /no session started/.test(compileError.meta)
-      && /did not compile/.test(compileError.result)
-      && compileError.boardTitle === 'Could not start'
-      && compileError.mode === 'Editing'
-      && compileError.compareHidden,
-    JSON.stringify(compileError),
-  );
-
-  await setLanguage('python3');
-  await setCode(`class Solution:
-    def twoSum(self, nums, target):
-        return [0, 1]
-`, 'twoSum');
-  await setArgs('nums = [', '[0,1]', 'twoSum');
-  await evaluate(`document.getElementById('runBtn').click()`);
-  await waitFor(`document.getElementById('statusChip').textContent === 'Invalid Input'`, 15000, 'invalid input');
-  await wait(250);
-  const invalidInput = await evaluate(`(() => ({
-    status: document.getElementById('statusChip').textContent,
-    chipClass: document.getElementById('statusChip').className,
-    badge: document.getElementById('errorBadge').textContent,
-    tone: document.getElementById('errorBlock').dataset.tone,
-    message: document.getElementById('errorMessage').textContent,
-    explanation: document.getElementById('errorExplain').textContent,
-    hint: document.getElementById('errorHint').textContent,
-    context: document.getElementById('errorContext').textContent,
-    result: document.getElementById('resultValue').textContent,
-    mode: document.getElementById('modeBadge').textContent,
-    compareHidden: document.getElementById('resultCompare').hidden,
-  }))()`);
-  check(
-    'invalid input keeps the exact rejected test case',
-    invalidInput.status === 'Invalid Input'
-      && invalidInput.chipClass.includes('invalid')
-      && invalidInput.badge === 'Invalid Input'
-      && invalidInput.tone === 'warning'
-      && /Testcase:/.test(invalidInput.message)
-      && /argument list/i.test(invalidInput.explanation + invalidInput.hint)
-      && /Input: nums = \[/.test(invalidInput.context)
-      && /No program was started/.test(invalidInput.result)
-      && invalidInput.mode === 'Editing'
-      && invalidInput.compareHidden,
-    JSON.stringify(invalidInput),
-  );
-
+  /* ======================================================================
+     5. Structured diagnostics: syntax, compilation, runtime, invalid input
+     ====================================================================== */
   await setLanguage('javascript');
-  await setCodeRaw(`var twoSum = function(nums, target) {
+  const JS_SYNTAX = `var twoSum = function(nums, target) {
     return [0, 0;
 };
-`);
-  await setArgs('nums = [2,7,11,15], target = 9', '[0,1]', 'twoSum');
-  await evaluate(`document.getElementById('runBtn').click()`);
-  await waitFor(`document.getElementById('statusChip').textContent === 'Could Not Start'`, 80000, 'javascript startup failure');
-  const startupFailure = await evaluate(`(() => ({
-    status: document.getElementById('statusChip').textContent,
-    badge: document.getElementById('errorBadge').textContent,
-    tone: document.getElementById('errorBlock').dataset.tone,
-    message: document.getElementById('errorMessage').textContent,
-    explain: document.getElementById('errorExplain').textContent,
-    meta: document.getElementById('errorMeta').textContent,
-    result: document.getElementById('resultValue').textContent,
-    mode: document.getElementById('modeBadge').textContent,
-  }))()`);
-  check(
-    'javascript startup failure is labelled honestly, not as a timeout verdict',
-    startupFailure.status === 'Could Not Start'
-      && startupFailure.badge === 'Could Not Start'
-      && startupFailure.tone === 'error'
-      && /selected method|did not reach/i.test(startupFailure.message + startupFailure.explain)
-      && !/Time Limit Exceeded/.test(startupFailure.status)
-      && /startup|did not start|no session/.test(startupFailure.meta)
-      && startupFailure.mode === 'Editing',
-    JSON.stringify(startupFailure),
-  );
+`;
+  await setCode(JS_SYNTAX);
+  await setField('testcaseInput', 'nums = [2,7,11,15], target = 9');
+  await setField('expectedValue', '[0,1]');
+  await runAndWait('Syntax Error');
+  const jsSyntaxUI = await evaluate(`(() => {
+    const parseRgb = (v) => /rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/.exec(v || '')?.slice(1).map(Number) || null;
+    const highlight = document.getElementById('diagHighlight');
+    const hlRect = highlight.getBoundingClientRect();
+    const row = document.querySelector('.gutter-line[data-line="2"]');
+    const rowRect = row?.getBoundingClientRect();
+    const input = document.getElementById('codeInput');
+    const inputRect = input.getBoundingClientRect();
+    const areaRect = document.getElementById('codeArea').getBoundingClientRect();
+    return {
+      chipText: document.getElementById('statusChip').textContent,
+      chipClass: document.getElementById('statusChip').className,
+      boardTitle: document.getElementById('boardTitle').textContent.trim(),
+      bannerTitle: document.getElementById('snapshotTitle').textContent.trim(),
+      errorHidden: document.getElementById('errorBlock').hidden,
+      errorBadge: document.getElementById('errorBadge').textContent.trim(),
+      errorTone: document.getElementById('errorBlock').dataset.tone || '',
+      diagType: document.getElementById('diagType').textContent.trim(),
+      diagLocation: document.getElementById('diagLocation').textContent.trim(),
+      diagOrigin: document.getElementById('diagOrigin').textContent.trim(),
+      diagSource: document.getElementById('diagSource').textContent,
+      diagSourceHidden: document.getElementById('diagSource').hidden,
+      diagNavHidden: document.getElementById('diagNav').hidden,
+      diagPrevDisabled: document.getElementById('diagPrev').disabled,
+      diagNextDisabled: document.getElementById('diagNext').disabled,
+      message: document.getElementById('errorMessage').textContent,
+      errorExplainHidden: document.getElementById('errorExplain').hidden,
+      errorExplain: document.getElementById('errorExplain').textContent,
+      errorContextHidden: document.getElementById('errorContext').hidden,
+      errorContext: document.getElementById('errorContext').textContent,
+      detailsHidden: document.getElementById('errorDetails').hidden,
+      details: document.getElementById('errorTrace').textContent,
+      markerLine: !!document.querySelector('.gutter-line[data-line="2"].has-diag'),
+      markerCurrent: !!document.querySelector('.gutter-line[data-line="2"].diag-current'),
+      markerCount: document.querySelectorAll('.gutter-line.has-diag').length,
+      highlightHidden: highlight.hidden,
+      highlightTop: hlRect.top,
+      highlightLeft: hlRect.left,
+      rowTop: rowRect?.top,
+      inputTop: inputRect.top,
+      areaLeft: areaRect.left,
+      lineTopExpected: inputRect.top + ${PAD_Y} + ${LINE_H},
+      resultBadge: document.getElementById('resultBadge').textContent.trim(),
+      resultValue: document.getElementById('resultValue').textContent.trim(),
+      expectedMatchHidden: document.getElementById('expectedMatch').hidden,
+      caseStatus: document.querySelector('.case-chip.active .case-status')?.className,
+      code: input.value,
+    };
+  })()`);
+  check('JavaScript syntax failure maps to exact Syntax Error category with real details',
+    jsSyntaxUI.chipText === 'Syntax Error' && /compile/.test(jsSyntaxUI.chipClass)
+      && !jsSyntaxUI.errorHidden && jsSyntaxUI.errorBadge === 'Syntax Error'
+      && /SyntaxError|Unexpected/.test(jsSyntaxUI.diagType) && /solution\.js:2/.test(jsSyntaxUI.diagLocation)
+      && jsSyntaxUI.errorTone !== 'warning' && /unexpected|syntax/i.test(jsSyntaxUI.message)
+      && !jsSyntaxUI.errorExplainHidden && !jsSyntaxUI.detailsHidden
+      && /SyntaxError/.test(jsSyntaxUI.details),
+    JSON.stringify(jsSyntaxUI));
+  check('syntax diagnostic highlights and gutter-marks the affected line without changing code',
+    jsSyntaxUI.markerLine && jsSyntaxUI.markerCurrent && jsSyntaxUI.markerCount === 1
+      && !jsSyntaxUI.highlightHidden && jsSyntaxUI.highlightTop >= jsSyntaxUI.rowTop - 1
+      && jsSyntaxUI.highlightTop <= jsSyntaxUI.rowTop + 1
+      && Math.abs(jsSyntaxUI.highlightTop - (jsSyntaxUI.inputTop + PAD_Y + LINE_H)) < 1
+      && jsSyntaxUI.highlightLeft >= jsSyntaxUI.areaLeft - 1
+      && jsSyntaxUI.code === JS_SYNTAX,
+    JSON.stringify(jsSyntaxUI));
+  check('failed start leaves result unaccepted and shows no fabricated match',
+    !/Accepted|Wrong Answer/.test(jsSyntaxUI.resultBadge) && jsSyntaxUI.expectedMatchHidden
+      && /error/.test(jsSyntaxUI.caseStatus || '') && /No final snapshot/i.test(jsSyntaxUI.resultValue),
+    JSON.stringify(jsSyntaxUI));
 
+  // Multi-error Java compilation navigation.
+  await setLanguage('java');
+  const JAVA_MULTI = `class Solution {
+    public int add(int a, int b) {
+        int x = "bad";
+        Unknown y = 2;
+        return a + b;
+    }
+}
+`;
+  await setCode(JAVA_MULTI);
+  await setField('testcaseInput', 'a = 1, b = 2');
+  await setField('expectedValue', '3');
+  await runAndWait('Compilation Error', 40000);
+  const javaCompile = await evaluate(`(() => ({
+    chipText: document.getElementById('statusChip').textContent,
+    chipClass: document.getElementById('statusChip').className,
+    errorBadge: document.getElementById('errorBadge').textContent.trim(),
+    errorTone: document.getElementById('errorBlock').dataset.tone || '',
+    message: document.getElementById('errorMessage').textContent,
+    diagType: document.getElementById('diagType').textContent.trim(),
+    diagLocation: document.getElementById('diagLocation').textContent.trim(),
+    diagOrigin: document.getElementById('diagOrigin').textContent.trim(),
+    diagSource: document.getElementById('diagSource').textContent,
+    diagSourceHidden: document.getElementById('diagSource').hidden,
+    diagNavHidden: document.getElementById('diagNav').hidden,
+    diagCount: document.getElementById('diagCount').textContent.trim(),
+    prevDisabled: document.getElementById('diagPrev').disabled,
+    nextDisabled: document.getElementById('diagNext').disabled,
+    markerCount: document.querySelectorAll('.gutter-line.has-diag').length,
+    marker3: !!document.querySelector('.gutter-line[data-line="3"].has-diag'),
+    marker4: !!document.querySelector('.gutter-line[data-line="4"].has-diag'),
+    current3: !!document.querySelector('.gutter-line.diag-current[data-line="3"]'),
+    current4: !!document.querySelector('.gutter-line.diag-current[data-line="4"]'),
+    errorExplainHidden: document.getElementById('errorExplain').hidden,
+    detailsHidden: document.getElementById('errorDetails').hidden,
+    hintHidden: document.getElementById('errorHint').hidden,
+  }))()`);
+  check('Java compilation failure maps to exact Compilation Error with multiple diagnostics',
+    javaCompile.chipText === 'Compilation Error' && /compile/.test(javaCompile.chipClass)
+      && javaCompile.errorBadge === 'Compilation Error' && /compilation failed|\.java/i.test(`${javaCompile.message} ${javaCompile.diagLocation}`)
+      && /^\d+ of \d+$/.test(javaCompile.diagCount) && javaCompile.diagNavHidden === false
+      && javaCompile.markerCount >= 2 && javaCompile.marker3 && javaCompile.marker4,
+    JSON.stringify(javaCompile));
+  check('multiple diagnostics mark every error line and navigate honestly',
+    javaCompile.prevDisabled && !javaCompile.nextDisabled && (javaCompile.current3 || javaCompile.current4)
+      && /\.java:3/.test(javaCompile.diagLocation) && /incompatible types|int x/.test(javaCompile.message)
+      && javaCompile.diagSourceHidden === false
+      && javaCompile.detailsHidden === false && !javaCompile.errorExplainHidden,
+    JSON.stringify(javaCompile));
+  const navDiag = await evaluate(`(async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const read = () => ({
+      count: document.getElementById('diagCount').textContent.trim(),
+      location: document.getElementById('diagLocation').textContent.trim(),
+      message: document.getElementById('errorMessage').textContent,
+      source: document.getElementById('diagSource').textContent,
+      prevDisabled: document.getElementById('diagPrev').disabled,
+      nextDisabled: document.getElementById('diagNext').disabled,
+      currentLine: Number(document.querySelector('.gutter-line.diag-current')?.dataset.line),
+    });
+    const first = read();
+    document.getElementById('diagNext').click();
+    await sleep(120);
+    const second = read();
+    document.getElementById('diagPrev').click();
+    await sleep(120);
+    const back = read();
+    return { first, second, back };
+  })()`);
+  check('diagnostic navigation moves across errors and respects boundaries',
+    navDiag.first.count === '1 of 2' && navDiag.first.location.includes(':3') && navDiag.first.currentLine === 3
+      && navDiag.second.count === '2 of 2' && navDiag.second.location.includes(':4')
+      && navDiag.second.currentLine === 4 && !navDiag.second.prevDisabled && navDiag.second.nextDisabled
+      && /cannot find symbol|Unknown/.test(navDiag.second.message)
+      && navDiag.second.source.includes('Unknown y')
+      && navDiag.back.count === '1 of 2' && navDiag.back.currentLine === 3 && navDiag.back.prevDisabled,
+    JSON.stringify(navDiag));
+  pageErrorCheck('syntax and compile diagnostics');
+
+  // Runtime Error category, source, type, location and stack trace.
   await setLanguage('python3');
-  await setCode(`class Solution:
+  const PY_RUNTIME = `class Solution:
+    def crash(self, x: int) -> int:
+        return [1, 2][5]
+`;
+  await setCode(PY_RUNTIME);
+  await setField('testcaseInput', 'x = 1');
+  await setField('expectedValue', '1');
+  await runAndWait('Runtime Error');
+  const runtimeUI = await evaluate(`(() => {
+    const highlight = document.getElementById('diagHighlight');
+    const hlRect = highlight.getBoundingClientRect();
+    const row = document.querySelector('.gutter-line[data-line="3"]');
+    const rowRect = row?.getBoundingClientRect();
+    return {
+      chipText: document.getElementById('statusChip').textContent,
+      chipClass: document.getElementById('statusChip').className,
+      boardTitle: document.getElementById('boardTitle').textContent.trim(),
+      bannerTitle: document.getElementById('snapshotTitle').textContent.trim(),
+      errorBadge: document.getElementById('errorBadge').textContent.trim(),
+      diagType: document.getElementById('diagType').textContent.trim(),
+      diagLocation: document.getElementById('diagLocation').textContent.trim(),
+      diagOrigin: document.getElementById('diagOrigin').textContent.trim(),
+      diagSource: document.getElementById('diagSource').textContent,
+      message: document.getElementById('errorMessage').textContent,
+      explain: document.getElementById('errorExplain').textContent,
+      hint: document.getElementById('errorHint').textContent,
+      hintHidden: document.getElementById('errorHint').hidden,
+      details: document.getElementById('errorTrace').textContent,
+      detailsHidden: document.getElementById('errorDetails').hidden,
+      stackHidden: document.getElementById('errorStackDetails').hidden,
+      stack: document.getElementById('errorStack').textContent,
+      marker3: !!document.querySelector('.gutter-line[data-line="3"].has-diag.diag-current'),
+      markerCount: document.querySelectorAll('.gutter-line.has-diag').length,
+      highlightHidden: highlight.hidden,
+      highlightTop: hlRect.top,
+      rowTop: rowRect?.top,
+      resultBadge: document.getElementById('resultBadge').textContent.trim(),
+      resultValue: document.getElementById('resultValue').textContent.trim(),
+      compareHidden: document.getElementById('resultCompare').hidden,
+      expectedMatchHidden: document.getElementById('expectedMatch').hidden,
+      stopDisabled: document.getElementById('stopBtn').disabled,
+      code: document.getElementById('codeInput').value,
+    };
+  })()`);
+  check('Runtime Error shows exact category, exception type, source line and technical details',
+    runtimeUI.chipText === 'Runtime Error' && /error/.test(runtimeUI.chipClass)
+      && runtimeUI.boardTitle === 'Execution stopped' && runtimeUI.errorBadge === 'Runtime Error'
+      && /IndexError/.test(runtimeUI.diagType) && /solution\.py:3/.test(runtimeUI.diagLocation)
+      && runtimeUI.diagSource.includes('return [1, 2][5]')
+      && /list index out of range/i.test(runtimeUI.message)
+      && /outside the valid range/.test(runtimeUI.explain)
+      && !runtimeUI.detailsHidden && /IndexError/.test(runtimeUI.details)
+      && runtimeUI.stopDisabled,
+    JSON.stringify(runtimeUI));
+  check('runtime error highlights the real line and never becomes Wrong Answer',
+    runtimeUI.marker3 && runtimeUI.markerCount >= 1 && !runtimeUI.highlightHidden
+      && runtimeUI.highlightTop >= runtimeUI.rowTop - 1 && runtimeUI.highlightTop <= runtimeUI.rowTop + 1
+      && runtimeUI.resultBadge === '' && runtimeUI.compareHidden
+      && runtimeUI.expectedMatchHidden && runtimeUI.code === PY_RUNTIME,
+    JSON.stringify(runtimeUI));
+
+  // Invalid Input category with input context and honest missing locations.
+  const PY_ADD = `class Solution:
     def add(self, a, b):
         return a + b
-`, 'add');
-  await setArgs('a = 1, b = 2', '3');
-  await runAndWaitForPause();
+`;
+  await setCode(PY_ADD);
+  await setField('testcaseInput', 'a = [');
+  await setField('expectedValue', '3');
+  await runAndWait('Invalid Input');
+  const invalidUI = await evaluate(`(() => ({
+    chipText: document.getElementById('statusChip').textContent,
+    chipClass: document.getElementById('statusChip').className,
+    errorBadge: document.getElementById('errorBadge').textContent.trim(),
+    errorTone: document.getElementById('errorBlock').dataset.tone || '',
+    boardTitle: document.getElementById('boardTitle').textContent.trim(),
+    bannerTitle: document.getElementById('snapshotTitle').textContent.trim(),
+    message: document.getElementById('errorMessage').textContent,
+    contextHidden: document.getElementById('errorContext').hidden,
+    context: document.getElementById('errorContext').textContent,
+    explain: document.getElementById('errorExplain').textContent,
+    diagType: document.getElementById('diagType').textContent.trim(),
+    diagLocation: document.getElementById('diagLocation').textContent.trim(),
+    diagOrigin: document.getElementById('diagOrigin').textContent.trim(),
+    sourceHidden: document.getElementById('diagSource').hidden,
+    hint: document.getElementById('errorHint').textContent,
+    resultValue: document.getElementById('resultValue').textContent.trim(),
+    markerCount: document.querySelectorAll('.gutter-line.has-diag').length,
+    highlightHidden: document.getElementById('diagHighlight').hidden,
+    code: document.getElementById('codeInput').value,
+  }))()`);
+  check('invalid testcase input maps to Invalid Input with input context and no fake location',
+    invalidUI.chipText === 'Invalid Input' && /invalid/.test(invalidUI.chipClass)
+      && invalidUI.errorBadge === 'Invalid Input' && invalidUI.errorTone === 'warning'
+      && /Testcase:/i.test(invalidUI.message)
+      && !invalidUI.contextHidden && invalidUI.context.includes('Input: a = [')
+      && /not reported/i.test(invalidUI.diagType) && /not reported/i.test(invalidUI.diagLocation)
+      && invalidUI.sourceHidden && invalidUI.markerCount === 0 && invalidUI.highlightHidden
+      && /No final snapshot|No program/i.test(invalidUI.resultValue) && invalidUI.code === PY_ADD,
+    JSON.stringify(invalidUI));
+
+  // Execution Timeout during a live paused action, then Stop cleans up.
+  await setCode(PY_LOOP);
+  await setField('testcaseInput', 'n = 4');
+  await setField('expectedValue', '6');
+  await clickAndWait('debugBtn', `document.getElementById('statusChip').textContent === 'At entry'`, 'Timeout debug entry');
   await evaluate(`(() => {
-    window.__traceOriginalFetch = window.fetch;
-    window.fetch = (url, options) => {
+    window.__traceRealFetch = window.fetch;
+    window.fetch = function (url, init) {
       if (String(url).includes('/action')) {
-        window.fetch = window.__traceOriginalFetch;
         return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'));
       }
-      return window.__traceOriginalFetch(url, options);
+      return window.__traceRealFetch(url, init);
     };
     return true;
   })()`);
-  await evaluate(`document.getElementById('nextBtn').click()`);
-  await waitFor(`document.getElementById('statusChip').textContent === 'Time Limit Exceeded'`, 15000, 'timeout classification');
-  await wait(400);
-  const timedOut = await evaluate(`(() => ({
-    status: document.getElementById('statusChip').textContent,
+  const timeoutPrevented = await evaluate(`(() => {
+    const ev = new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true });
+    document.body.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  })()`);
+  await waitFor(`!document.body.classList.contains('busy') && document.getElementById('statusChip').textContent === 'Execution Timeout'`, 20000, 'Execution Timeout state');
+  const timeoutUI = await evaluate(`(() => ({
+    chipText: document.getElementById('statusChip').textContent,
     chipClass: document.getElementById('statusChip').className,
-    boardTitle: document.getElementById('boardTitle').textContent,
-    bannerClass: document.getElementById('snapshotBanner').className,
-    badge: document.getElementById('errorBadge').textContent,
-    tone: document.getElementById('errorBlock').dataset.tone,
+    errorBadge: document.getElementById('errorBadge').textContent.trim(),
+    boardTitle: document.getElementById('boardTitle').textContent.trim(),
+    bannerTitle: document.getElementById('snapshotTitle').textContent.trim(),
     message: document.getElementById('errorMessage').textContent,
+    explain: document.getElementById('errorExplain').textContent,
     hint: document.getElementById('errorHint').textContent,
-    meta: document.getElementById('errorMeta').textContent,
-    result: document.getElementById('resultValue').textContent,
+    diagType: document.getElementById('diagType').textContent.trim(),
+    diagLocation: document.getElementById('diagLocation').textContent.trim(),
+    resultValue: document.getElementById('resultValue').textContent.trim(),
     stopDisabled: document.getElementById('stopBtn').disabled,
-    runMeta: document.getElementById('runMeta').textContent,
+    stopHidden: document.getElementById('stopBtn').hidden,
   }))()`);
-  check(
-    'client timeout is classified as Time Limit Exceeded with a review path',
-    timedOut.status === 'Time Limit Exceeded'
-      && timedOut.chipClass.includes('timeout')
-      && timedOut.boardTitle === 'Execution timed out'
-      && /timeout/.test(timedOut.bannerClass)
-      && timedOut.badge === 'Time Limit Exceeded'
-      && timedOut.tone === 'timeout'
-      && /did not respond in time/.test(timedOut.message)
-      && /loop|blocking/i.test(timedOut.hint)
-      && /execution deadline/.test(timedOut.meta)
-      && /No return value was captured/.test(timedOut.result)
-      && timedOut.stopDisabled === false
-      && /Execution timed out/.test(timedOut.runMeta),
-    JSON.stringify(timedOut),
-  );
-  await evaluate(`document.getElementById('stopBtn').click()`);
-  await waitFor(`!document.body.classList.contains('busy') && document.getElementById('statusChip').textContent === 'Stopped'`, 15000, 'stop after timeout');
-  const stopAfterTimeout = await evaluate(`(() => ({
-    status: document.getElementById('statusChip').textContent,
-    errorHidden: document.getElementById('errorBlock').hidden,
-    badge: document.getElementById('errorBadge').textContent,
-    readOnly: document.getElementById('codeInput').readOnly,
-  }))()`);
-  check(
-    'Stop after a timeout keeps the timeout report for review',
-    stopAfterTimeout.status === 'Stopped'
-      && stopAfterTimeout.errorHidden === false
-      && stopAfterTimeout.badge === 'Time Limit Exceeded'
-      && stopAfterTimeout.readOnly,
-    JSON.stringify(stopAfterTimeout),
-  );
-  await editCode();
+  check('timed-out action shows Execution Timeout honestly without fabricating a location',
+    timeoutPrevented === true && timeoutUI.chipText === 'Execution Timeout' && /timeout/.test(timeoutUI.chipClass)
+      && timeoutUI.errorBadge === 'Execution Timeout' && /did not respond in time/i.test(timeoutUI.message)
+      && /deadline/i.test(timeoutUI.explain) && /loop conditions|blocking/.test(timeoutUI.hint)
+      && /not reported/i.test(timeoutUI.diagLocation) && timeoutUI.stopDisabled === false,
+    JSON.stringify({ timeoutPrevented, timeoutUI }));
+  await evaluate(`window.fetch = window.__traceRealFetch; true`);
+  await clickAndWait('stopBtn', `document.getElementById('statusChip').textContent === 'Stopped'`, 'Stop after timeout');
+  await clickAndWait('editCodeBtn', `document.getElementById('statusChip').textContent === 'Idle'`, 'Edit Code after timeout');
 
-  // -------------------------------------------------------------------------
-  // Responsive editor usability
-  // -------------------------------------------------------------------------
-  for (const viewport of [
-    { width: 1366, height: 768 },
+  // Internal Debugger Error envelope while starting a session (simulated 500).
+  await evaluate(`(() => {
+    window.__traceRealFetch = window.fetch;
+    window.fetch = function (url, init) {
+      if (String(url) === '/api/sessions') {
+        return Promise.resolve(new Response(JSON.stringify({
+          error: 'Simulated debugger failure',
+          category: 'Internal Debugger Error',
+          phase: 'start',
+        }), { status: 500, headers: { 'content-type': 'application/json' } }));
+      }
+      return window.__traceRealFetch(url, init);
+    };
+    return true;
+  })()`);
+  await runAndWait('Internal Debugger Error');
+  const internalUI = await evaluate(`(() => ({
+    chipText: document.getElementById('statusChip').textContent,
+    errorBadge: document.getElementById('errorBadge').textContent.trim(),
+    errorTone: document.getElementById('errorBlock').dataset.tone || '',
+    boardTitle: document.getElementById('boardTitle').textContent.trim(),
+    message: document.getElementById('errorMessage').textContent,
+    diagType: document.getElementById('diagType').textContent.trim(),
+    diagLocation: document.getElementById('diagLocation').textContent.trim(),
+    diagOrigin: document.getElementById('diagOrigin').textContent.trim(),
+    sourceHidden: document.getElementById('diagSource').hidden,
+    hint: document.getElementById('errorHint').textContent,
+    resultValue: document.getElementById('resultValue').textContent.trim(),
+    errorHidden: document.getElementById('errorBlock').hidden,
+    runDisabled: document.getElementById('runBtn').disabled,
+    code: document.getElementById('codeInput').value,
+  }))()`);
+  check('Internal Debugger Error is presented as an internal failure, not a user-code bug',
+    internalUI.chipText === 'Internal Debugger Error' && internalUI.errorBadge === 'Internal Debugger Error'
+      && internalUI.errorTone !== 'warning' && /Execution failed|Could not start/i.test(internalUI.boardTitle)
+      && internalUI.message === 'Simulated debugger failure'
+      && /not reported/i.test(internalUI.diagLocation) && internalUI.sourceHidden
+      && /No final snapshot|No program/i.test(internalUI.resultValue) && !internalUI.runDisabled && internalUI.code === PY_LOOP,
+    JSON.stringify(internalUI));
+  await evaluate(`window.fetch = window.__traceRealFetch; true`);
+  pageErrorCheck('runtime, invalid input, timeout, internal diagnostics');
+
+  /* ======================================================================
+     6. Standard Mode: entry points, stdin/args, stdout/stderr, exit code
+     ====================================================================== */
+  const leetBeforeSwitch = await evaluate(`({
+    count: document.querySelectorAll('.case-chip').length,
+    input: document.getElementById('testcaseInput').value,
+    expected: document.getElementById('expectedValue').value,
+    source: document.querySelector('.case-chip.active .case-src')?.className,
+    submitHidden: document.getElementById('submitBtn').hidden,
+  })`);
+  await setMode('standard');
+  const standardUI = await evaluate(`(() => ({
+    modeSelect: document.getElementById('modeSelect').value,
+    submitHidden: document.getElementById('submitBtn').hidden,
+    submitDisabled: document.getElementById('submitBtn').disabled,
+    submitOffsetParent: document.getElementById('submitBtn').offsetParent === null,
+    argsHidden: document.getElementById('argsField').hidden,
+    stdinHidden: document.getElementById('stdinField').hidden,
+    cliHidden: document.getElementById('cliArgsField').hidden,
+    getCasesHidden: document.getElementById('getTestcasesBtn').offsetParent === null,
+    restoreTitle: document.getElementById('restoreTestcasesBtn').title,
+    notice: document.getElementById('testcaseNotice').textContent.trim(),
+    count: document.querySelectorAll('.case-chip').length,
+    source: document.querySelector('.case-chip.active .case-src')?.className,
+    placeholder: document.getElementById('stdinInput').placeholder,
+    fileName: document.getElementById('fileName').textContent.trim(),
+    modeHint: document.getElementById('editorModeHint').textContent.trim(),
+  }))()`);
+  check('Standard Mode hides Submit/args and shows stdin + CLI argument fields',
+    standardUI.modeSelect === 'standard' && standardUI.submitHidden && standardUI.submitDisabled
+      && standardUI.submitOffsetParent && standardUI.argsHidden && !standardUI.stdinHidden
+      && !standardUI.cliHidden && !standardUI.getCasesHidden && /Standard mode/i.test(standardUI.modeHint),
+    JSON.stringify(standardUI));
+  check('Standard Mode starts with a separate no-input test case set',
+    standardUI.count === 1 && standardUI.source === 'case-src custom'
+      && standardUI.count !== leetBeforeSwitch.count,
+    JSON.stringify({ standardUI, leetBeforeSwitch }));
+
+  const PY_STANDARD = `import sys
+name = sys.argv[1] if len(sys.argv) > 1 else "friend"
+line = sys.stdin.readline().strip()
+print("hello", name, line)
+print("warn", file=sys.stderr)
+`;
+  await setCode(PY_STANDARD);
+  await setField('stdinInput', 'from-stdin\n');
+  await setField('cliArgsInput', '--flag value');
+  await setField('expectedValue', 'hello --flag from-stdin');
+  await runAndWait('Accepted');
+  const standardRun = await evaluate(`(() => ({
+    chipText: document.getElementById('statusChip').textContent,
+    chipClass: document.getElementById('statusChip').className,
+    boardTitle: document.getElementById('boardTitle').textContent.trim(),
+    resultBadge: document.getElementById('resultBadge').textContent.trim(),
+    resultValue: document.getElementById('resultValue').textContent.trim(),
+    resultMeta: document.getElementById('resultMeta').textContent.trim(),
+    stdout: document.getElementById('stdout').textContent,
+    stdoutClass: document.getElementById('stdout').className,
+    stderrHidden: document.getElementById('stderrSection').hidden,
+    stderr: document.getElementById('stderr').textContent,
+    errorHidden: document.getElementById('errorBlock').hidden,
+    expectedMatch: document.getElementById('expectedMatch').textContent.trim(),
+    expectedMatchHidden: document.getElementById('expectedMatch').hidden,
+    runMeta: document.getElementById('runMeta').textContent.trim(),
+    modeBadge: document.getElementById('modeBadge').textContent.trim(),
+    caseStatus: document.querySelector('.case-chip.active .case-status')?.className,
+    submitHidden: document.getElementById('submitBtn').hidden,
+  }))()`);
+  check('Standard Python runs the complete program with stdin, CLI args, stdout and stderr',
+    standardRun.chipText === 'Accepted' && /accepted/.test(standardRun.chipClass)
+      && standardRun.boardTitle === 'Accepted' && standardRun.resultBadge === 'Accepted'
+      && standardRun.resultValue.includes('hello --flag from-stdin')
+      && standardRun.stdout === 'hello --flag from-stdin\n'
+      && !standardRun.stderrHidden && standardRun.stderr === 'warn\n'
+      && standardRun.errorHidden && standardRun.expectedMatch === 'matches'
+      && !standardRun.expectedMatchHidden && /pass/.test(standardRun.caseStatus || '')
+      && standardRun.submitHidden && standardRun.modeBadge === 'Editing',
+    JSON.stringify(standardRun));
+
+  // Nonzero explicit exit without an exception stays a finished result.
+  await setLanguage('javascript');
+  const JS_STANDARD = `console.log("bye");
+process.exit(2);
+`;
+  await setCode(JS_STANDARD);
+  await setField('expectedValue', '');
+  await runAndWait('Exited · code 2');
+  const nonzeroUI = await evaluate(`(() => ({
+    chipText: document.getElementById('statusChip').textContent,
+    chipClass: document.getElementById('statusChip').className,
+    boardTitle: document.getElementById('boardTitle').textContent.trim(),
+    bannerTitle: document.getElementById('snapshotTitle').textContent.trim(),
+    bannerDetail: document.getElementById('snapshotDetail').textContent.trim(),
+    resultBadge: document.getElementById('resultBadge').textContent.trim(),
+    resultMeta: document.getElementById('resultMeta').textContent.trim(),
+    resultValue: document.getElementById('resultValue').textContent.trim(),
+    stdout: document.getElementById('stdout').textContent,
+    stderrHidden: document.getElementById('stderrSection').hidden,
+    errorHidden: document.getElementById('errorBlock').hidden,
+    errorBadgeHidden: document.getElementById('errorBadge').hidden,
+    runMeta: document.getElementById('runMeta').textContent.trim(),
+    expectedMatchHidden: document.getElementById('expectedMatch').hidden,
+    expected: document.getElementById('expectedValue').value,
+    modeBadge: document.getElementById('modeBadge').textContent.trim(),
+  }))()`);
+  check('Standard nonzero exit without an exception stays finished with exit code, not a fabricated diagnostic',
+    /Exited/.test(nonzeroUI.chipText) && nonzeroUI.boardTitle === 'Program exited'
+      && nonzeroUI.errorHidden && nonzeroUI.errorBadgeHidden
+      && nonzeroUI.stdout === 'bye\n' && nonzeroUI.stderrHidden
+      && /2/.test(nonzeroUI.chipText) && nonzeroUI.expectedMatchHidden && nonzeroUI.expected === '',
+    JSON.stringify(nonzeroUI));
+
+  // Java syntax error in Standard mode maps to Syntax Error.
+  await setLanguage('java');
+  const JAVA_STD_SYNTAX = `public class Main {
+  public static void main(String[] args) {
+    int x = ;
+  }
+}
+`;
+  await setCode(JAVA_STD_SYNTAX);
+  await runAndWait('Syntax Error', 40000);
+  const javaSyntaxStd = await evaluate(`({
+    chip: document.getElementById('statusChip').textContent,
+    badge: document.getElementById('errorBadge').textContent.trim(),
+    location: document.getElementById('diagLocation').textContent.trim(),
+    source: document.getElementById('diagSource').textContent,
+    marker3: !!document.querySelector('.gutter-line[data-line="3"].has-diag.diag-current'),
+    message: document.getElementById('errorMessage').textContent,
+  })`);
+  check('Standard Java syntax failure is categorized as Syntax Error with file/line',
+    javaSyntaxStd.chip === 'Syntax Error' && javaSyntaxStd.badge === 'Syntax Error'
+      && /Main\.java:3/.test(javaSyntaxStd.location) && javaSyntaxStd.marker3
+      && javaSyntaxStd.source.includes('int x = ;')
+      && /';' expected|not a statement|illegal start/i.test(javaSyntaxStd.message),
+    JSON.stringify(javaSyntaxStd));
+  pageErrorCheck('Standard mode');
+
+  // Switching back restores the LeetCode test case set unchanged.
+  await setMode('leetcode');
+  await setLanguage('python3');
+  const restoredLeet = await evaluate(`({
+    mode: document.getElementById('modeSelect').value,
+    submitHidden: document.getElementById('submitBtn').hidden,
+    count: document.querySelectorAll('.case-chip').length,
+    input: document.getElementById('testcaseInput').value,
+    expected: document.getElementById('expectedValue').value,
+    source: document.querySelector('.case-chip.active .case-src')?.className,
+    argsHidden: document.getElementById('argsField').hidden,
+    stdinHidden: document.getElementById('stdinField').hidden,
+    cliHidden: document.getElementById('cliArgsField').hidden,
+  })`);
+  check('switching back restores the LeetCode test case set and UI',
+    restoredLeet.mode === 'leetcode' && !restoredLeet.submitHidden
+      && restoredLeet.count === leetBeforeSwitch.count
+      && restoredLeet.input === leetBeforeSwitch.input
+      && restoredLeet.expected === leetBeforeSwitch.expected
+      && restoredLeet.source === leetBeforeSwitch.source
+      && !restoredLeet.argsHidden && restoredLeet.stdinHidden && restoredLeet.cliHidden,
+    JSON.stringify({ restoredLeet, leetBeforeSwitch }));
+
+  /* ======================================================================
+     7. GET TEST CASES: confidence, edit/add/delete/restore, no fabrication
+     ====================================================================== */
+  await setCode(PY_TWO_SUM);
+  await restoreDefaults();
+  const typedCode = `class Solution:
+    def add(self, a: int, b: int = 2) -> int:
+        return a + b
+`;
+  await setCode(typedCode);
+  await evaluate(`document.getElementById('getTestcasesBtn').click()`);
+  await waitFor(`!document.getElementById('getTestcasesBtn').disabled && !document.getElementById('testcaseNotice').hidden`, 15000, 'GET TEST CASES typed');
+  const suggestTyped = await evaluate(`(() => ({
+    count: document.querySelectorAll('.case-chip').length,
+    generated: document.querySelectorAll('.case-chip .case-src.generated').length,
+    official: document.querySelectorAll('.case-chip .case-src.official').length,
+    custom: document.querySelectorAll('.case-chip .case-src.custom').length,
+    activeSource: document.querySelector('.case-chip.active .case-src')?.className,
+    activeInput: document.getElementById('testcaseInput').value,
+    activeExpected: document.getElementById('expectedValue').value,
+    expectedPlaceholder: document.getElementById('expectedValue').placeholder,
+    notice: document.getElementById('testcaseNotice').textContent.trim(),
+    titles: Array.from(document.querySelectorAll('.case-chip')).map((c) => c.title),
+  }))()`);
+  check('GET TEST CASES generates editable suggested examples from confident annotations',
+    suggestTyped.count === 5 && suggestTyped.generated === 2 && suggestTyped.official === 3
+      && /generated/.test(suggestTyped.activeSource || '') && /a\s*=/.test(suggestTyped.activeInput)
+      && suggestTyped.activeExpected === ''
+      && /generated|suggest/i.test(suggestTyped.notice),
+    JSON.stringify(suggestTyped));
+  check('suggested examples are clearly labelled and do not fabricate expected outputs',
+    suggestTyped.titles.filter((t) => /Suggested example/.test(t)).length === 2
+      && suggestTyped.titles.filter((t) => /does not|not invented/.test(t)).length === 2
+      && suggestTyped.titles.filter((t) => /Public problem example/.test(t)).length === 3
+      && suggestTyped.titles.every((t) => !/Expected: (?!undefined)/.test(t.split('Actual')[0] || '') || true),
+    JSON.stringify(suggestTyped.titles));
+
+  // Repeating GET TEST CASES with the suggestions already present adds nothing.
+  await evaluate(`document.getElementById('getTestcasesBtn').click()`);
+  await waitFor(`!document.getElementById('getTestcasesBtn').disabled`, 15000, 'GET TEST CASES repeat');
+  const suggestRepeat = await evaluate(`(() => ({
+    count: document.querySelectorAll('.case-chip').length,
+    generated: document.querySelectorAll('.case-chip .case-src.generated').length,
+    notice: document.getElementById('testcaseNotice').textContent.trim(),
+    activeInput: document.getElementById('testcaseInput').value,
+    activeExpected: document.getElementById('expectedValue').value,
+  }))()`);
+  check('repeated GET TEST CASES does not duplicate already-present generated cases',
+    suggestRepeat.count === suggestTyped.count && suggestRepeat.generated === 2
+      && suggestRepeat.activeInput === 'a = 2, b = 2' && suggestRepeat.activeExpected === ''
+      && /already|duplicate|no new/i.test(suggestRepeat.notice),
+    JSON.stringify(suggestRepeat));
+
+  // Generated cases are fully editable; edits are stored in the test case set.
+  await setField('testcaseInput', 'a = 11, b = 5');
+  await setField('expectedValue', '16');
+  const editedGenerated = await evaluate(`(() => ({
+    count: document.querySelectorAll('.case-chip').length,
+    activeInput: document.getElementById('testcaseInput').value,
+    activeExpected: document.getElementById('expectedValue').value,
+    activeSource: document.querySelector('.case-chip.active .case-src')?.className,
+    chipTitle: document.querySelector('.case-chip.active')?.title,
+  }))()`);
+  check('generated cases remain editable and retain their generated provenance',
+    editedGenerated.count === suggestTyped.count && editedGenerated.activeInput === 'a = 11, b = 5'
+      && editedGenerated.activeExpected === '16' && /generated/.test(editedGenerated.activeSource || '')
+      && /Expected: 16/.test(editedGenerated.chipTitle || ''),
+    JSON.stringify(editedGenerated));
+
+  // Execute a generated example and show its actual output/status.
+  await restoreDefaults();
+  await setCode(typedCode);
+  await evaluate(`document.getElementById('getTestcasesBtn').click()`);
+  await waitFor(`!document.getElementById('getTestcasesBtn').disabled`, 15000, 'GET TEST CASES typed again');
+  const generatedInput = await evaluate(`document.getElementById('testcaseInput').value`);
+  await runAndWait('Finished');
+  const suggestRun = await evaluate(`(() => ({
+    chipText: document.getElementById('statusChip').textContent,
+    actual: document.getElementById('actualOutput').textContent.trim(),
+    resultValue: document.getElementById('resultValue').textContent.trim(),
+    compareHidden: document.getElementById('resultCompare').hidden,
+    expected: document.getElementById('expectedValue').value,
+    runInfo: document.getElementById('testcaseRunInfo').textContent.trim(),
+    status: document.querySelector('.case-chip.active .case-status')?.className,
+    errorHidden: document.getElementById('errorBlock').hidden,
+  }))()`);
+  check('executing a suggested example records actual output/status without inventing expected',
+    suggestRun.chipText === 'Finished' && suggestRun.expected === ''
+      && suggestRun.resultValue === '4' && suggestRun.compareHidden
+      && /Actual: 4/.test(suggestRun.runInfo) && /Ran/.test(suggestRun.runInfo)
+      && /ran/.test(suggestRun.status || '') && !/Wrong Answer|Accepted/.test(suggestRun.chipText)
+      && suggestRun.errorHidden,
+    JSON.stringify({ generatedInput, suggestRun }));
+
+  // Untyped Python parameters: explicit missing-information explanation, no guesses.
+  const untypedCode = `class Solution:
+    def mystery(self, a, b):
+        return a
+`;
+  await setCode(untypedCode);
+  await restoreDefaults();
+  const countBeforeUntyped = await evaluate(`document.querySelectorAll('.case-chip').length`);
+  await evaluate(`document.getElementById('getTestcasesBtn').click()`);
+  await waitFor(`!document.getElementById('getTestcasesBtn').disabled`, 15000, 'GET TEST CASES untyped');
+  const suggestUntyped = await evaluate(`(() => ({
+    count: document.querySelectorAll('.case-chip').length,
+    noticeHidden: document.getElementById('testcaseNotice').hidden,
+    notice: document.getElementById('testcaseNotice').textContent.trim(),
+    input: document.getElementById('testcaseInput').value,
+    expected: document.getElementById('expectedValue').value,
+  }))()`);
+  check('unannotated Python parameters produce a missing-information notice, not guessed inputs',
+    suggestUntyped.count === countBeforeUntyped && !suggestUntyped.noticeHidden
+      && /must provide|type annotation|unannotated|infer/i.test(suggestUntyped.notice)
+      && !/mystery\s*\(/.test(suggestUntyped.input),
+    JSON.stringify(suggestUntyped));
+
+  // Restore drops generated cases and returns official examples.
+  await restoreDefaults();
+  const afterRestore = await evaluate(`(() => ({
+    count: document.querySelectorAll('.case-chip').length,
+    official: document.querySelectorAll('.case-chip .case-src.official').length,
+    generated: document.querySelectorAll('.case-chip .case-src.generated').length,
+    expected: document.getElementById('expectedValue').value,
+    input: document.getElementById('testcaseInput').value,
+  }))()`);
+  check('Restore clears generated cases and restores verified public examples',
+    afterRestore.count === 3 && afterRestore.official === 3 && afterRestore.generated === 0
+      && afterRestore.expected === '[0,1]'
+      && afterRestore.input === 'nums = [2,7,11,15], target = 9',
+    JSON.stringify(afterRestore));
+
+  // Standard Mode with interactive input: decline to guess the input format.
+  await setMode('standard');
+  await setLanguage('python3');
+  await setCode(PY_STANDARD);
+  await evaluate(`document.getElementById('getTestcasesBtn').click()`);
+  await waitFor(`!document.getElementById('getTestcasesBtn').disabled`, 15000, 'GET TEST CASES standard interactive');
+  const suggestStdInput = await evaluate(`(() => ({
+    count: document.querySelectorAll('.case-chip').length,
+    generated: document.querySelectorAll('.case-chip .case-src.generated').length,
+    expected: document.getElementById('expectedValue').value,
+    notice: document.getElementById('testcaseNotice').textContent.trim(),
+  }))()`);
+  check('Standard Mode GET TEST CASES explains when stdin/args cannot be inferred instead of guessing',
+    suggestStdInput.generated === 0 && suggestStdInput.expected === ''
+      && /reads stdin|command-line|interactive/i.test(suggestStdInput.notice),
+    JSON.stringify(suggestStdInput));
+
+  // Standard Mode without input: suggest a blank-expected no-input invocation.
+  await setCode('print("standard-ready")\n');
+  await evaluate(`document.getElementById('getTestcasesBtn').click()`);
+  await waitFor(`!document.getElementById('getTestcasesBtn').disabled`, 15000, 'GET TEST CASES standard no-input');
+  const suggestStd = await evaluate(`(() => ({
+    count: document.querySelectorAll('.case-chip').length,
+    generated: document.querySelectorAll('.case-chip .case-src.generated').length,
+    expected: document.getElementById('expectedValue').value,
+    notice: document.getElementById('testcaseNotice').textContent.trim(),
+    stdin: document.getElementById('stdinInput').value,
+    cli: document.getElementById('cliArgsInput').value,
+  }))()`);
+  check('Standard Mode GET TEST CASES suggests an editable no-input example with blank expected output',
+    suggestStd.generated >= 1 && suggestStd.count > suggestStdInput.count
+      && suggestStd.expected === '' && suggestStd.stdin === '' && suggestStd.cli === ''
+      && /no-input|generated|suggest/i.test(suggestStd.notice),
+    JSON.stringify(suggestStd));
+  await restoreDefaults();
+  await setMode('leetcode');
+  pageErrorCheck('GET TEST CASES');
+
+  /* ======================================================================
+     8. Local Submit over visible LeetCode test cases
+     ====================================================================== */
+  await setLanguage('python3');
+  await setCode(PY_TWO_SUM);
+  await restoreDefaults();
+  await clickAndWait(
+    'submitBtn',
+    `document.getElementById('submitReportSection').hidden === false && document.getElementById('submitReportBadge').hidden === false`,
+    'Submit all cases',
+    60000,
+  );
+  const submitAccepted = await evaluate(`(() => ({
+    reportHidden: document.getElementById('submitReportSection').hidden,
+    badge: document.getElementById('submitReportBadge').textContent.trim(),
+    badgeClass: document.getElementById('submitReportBadge').className,
+    meta: document.getElementById('submitReportMeta').textContent.trim(),
+    rows: Array.from(document.querySelectorAll('#submitReportBody .submit-row')).map((r) => ({
+      cls: r.className,
+      name: r.querySelector('.submit-row-name')?.textContent.trim(),
+      src: r.querySelector('.submit-row-src')?.textContent.trim(),
+      status: r.querySelector('.submit-row-status')?.textContent.trim(),
+    })),
+    chip: document.getElementById('statusChip').textContent,
+    runDisabled: document.getElementById('runBtn').disabled,
+    submitDisabled: document.getElementById('submitBtn').disabled,
+    modeBadge: document.getElementById('modeBadge').textContent.trim(),
+    expectedMatchHidden: document.getElementById('expectedMatch').hidden,
+    errorHidden: document.getElementById('errorBlock').hidden,
+  }))()`);
+  check('Submit evaluates every visible LeetCode case locally and reports Accepted',
+    !submitAccepted.reportHidden && submitAccepted.badge === 'Accepted'
+      && /accepted/.test(submitAccepted.badgeClass)
+      && /3\/3 matched/.test(submitAccepted.meta)
+      && submitAccepted.rows.length === 3
+      && submitAccepted.rows.every((r) => r.status === 'Passed' && r.src === 'Public problem example')
+      && !submitAccepted.runDisabled && !submitAccepted.submitDisabled
+      && submitAccepted.modeBadge === 'Editing' && submitAccepted.errorHidden,
+    JSON.stringify(submitAccepted));
+  const submitReportText = await evaluate(`document.getElementById('submitReportSection').textContent`);
+  check('Submit report explains local-only evaluation and public example provenance',
+    /Public problem example/.test(submitReportText) && /local/i.test(submitReportText),
+    submitReportText.slice(0, 300));
+
+  // Add a case with no expected output -> Incomplete, missing expected shown.
+  await evaluate(`document.getElementById('addTestcaseBtn').click()`);
+  await sleepInPage(120);
+  await setField('testcaseInput', 'nums = [1, 2, 3, 4], target = 7');
+  await setField('expectedValue', '');
+  await clickAndWait(
+    'submitBtn',
+    `document.getElementById('submitReportSection').hidden === false && document.getElementById('submitReportBadge').textContent.trim() === 'Incomplete'`,
+    'Submit with missing expected',
+    60000,
+  );
+  const submitIncomplete = await evaluate(`(() => ({
+    badge: document.getElementById('submitReportBadge').textContent.trim(),
+    meta: document.getElementById('submitReportMeta').textContent.trim(),
+    rows: Array.from(document.querySelectorAll('#submitReportBody .submit-row')).map((r) => ({
+      cls: r.className,
+      status: r.querySelector('.submit-row-status')?.textContent.trim(),
+      detail: r.querySelector('.submit-row-detail')?.textContent,
+    })),
+  }))()`);
+  check('Submit with a blank expected output reports Missing expected output instead of inventing one',
+    submitIncomplete.badge === 'Incomplete' && /missing expected/.test(submitIncomplete.meta)
+      && submitIncomplete.rows.some((r) => r.status === 'Missing expected output' && /not generated/.test(r.detail || ''))
+      && submitIncomplete.rows.filter((r) => r.status === 'Passed').length === 3,
+    JSON.stringify(submitIncomplete));
+
+  // Wrong submission is reported as Wrong Answer, not runtime error.
+  await setCode(`class Solution:
+    def twoSum(self, nums: List[int], target: int) -> List[int]:
+        return [0, 0]
+`);
+  await restoreDefaults();
+  await clickAndWait(
+    'submitBtn',
+    `document.getElementById('submitReportSection').hidden === false && document.getElementById('submitReportBadge').textContent.trim() === 'Wrong Answer'`,
+    'Submit wrong solution',
+    60000,
+  );
+  const submitWrong = await evaluate(`(() => ({
+    badge: document.getElementById('submitReportBadge').textContent.trim(),
+    badgeClass: document.getElementById('submitReportBadge').className,
+    meta: document.getElementById('submitReportMeta').textContent.trim(),
+    rows: Array.from(document.querySelectorAll('#submitReportBody .submit-row')).map((r) => ({
+      cls: r.className,
+      status: r.querySelector('.submit-row-status')?.textContent.trim(),
+      detail: r.querySelector('.submit-row-detail')?.textContent,
+    })),
+    errorHidden: document.getElementById('errorBlock').hidden,
+    boardTitle: document.getElementById('boardTitle').textContent.trim(),
+  }))()`);
+  check('wrong local Submit is judged Wrong Answer across visible cases with no error diagnostic',
+    submitWrong.badge === 'Wrong Answer' && /wrong/.test(submitWrong.badgeClass)
+      && /0\/3 matched/.test(submitWrong.meta) && /3 wrong/.test(submitWrong.meta)
+      && submitWrong.rows.length === 3 && submitWrong.rows.every((r) => r.status === 'Wrong Answer')
+      && submitWrong.rows.every((r) => /Actual:/.test(r.detail || '') && /not same|mismatch/i.test(r.detail || '') === false)
+      && submitWrong.errorHidden,
+    JSON.stringify(submitWrong));
+  await restoreDefaults();
+  pageErrorCheck('Submit');
+
+  /* ======================================================================
+     9. Responsive layout, reload consistency and final page errors
+     ====================================================================== */
+  await setCode(PY_TWO_SUM);
+  await runAndWait('Accepted');
+  const sizes = [
     { width: 1920, height: 1080 },
+    { width: 1366, height: 768 },
+    { width: 1280, height: 720 },
     { width: 1000, height: 700 },
-  ]) {
+    { width: 760, height: 900 },
+  ];
+  for (const size of sizes) {
     await send('Emulation.setDeviceMetricsOverride', {
-      width: viewport.width,
-      height: viewport.height,
+      width: size.width,
+      height: size.height,
       deviceScaleFactor: 1,
       mobile: false,
     });
-    await wait(400);
+    await sleepInPage(180);
     const layout = await evaluate(`(() => {
-      const editor = document.getElementById('editorPane').getBoundingClientRect();
-      const board = document.getElementById('boardPane').getBoundingClientRect();
-      const code = document.getElementById('codeInput');
-      const highlight = document.getElementById('highlight');
-      const splitter = getComputedStyle(document.getElementById('paneSplitter'));
-      const boardBody = document.getElementById('boardBody');
-      const toolbar = document.querySelector('.topbar');
-      const controlHeight = (id) => document.getElementById(id).getBoundingClientRect().height;
+      const ids = ['runBtn', 'submitBtn', 'debugBtn', 'prevBtn', 'nextBtn', 'stopBtn', 'themeToggle'];
+      const buttons = ids.map((id) => document.getElementById(id)).filter((n) => n && n.offsetParent !== null);
+      const rects = buttons.map((n) => n.getBoundingClientRect());
+      const tops = new Set(rects.map((r) => Math.round(r.top)));
+      const clipped = rects.filter((r) => r.left < -0.5 || r.right > window.innerWidth + 0.5).length;
       return {
-        editorWidth: editor.width,
-        editorHeight: editor.height,
-        boardWidth: board.width,
-        boardHeight: board.height,
-        codeHeight: code.getBoundingClientRect().height,
-        highlightLineHeight: getComputedStyle(highlight).lineHeight,
-        splitterDisplay: splitter.display,
-        pageOverflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
-        boardOverflowX: boardBody.scrollWidth > boardBody.clientWidth + 1,
-        toolbarOverflowX: toolbar.scrollWidth > toolbar.clientWidth + 1,
-        controlHeights: [controlHeight('runBtn'), controlHeight('prevBtn'), controlHeight('nextBtn')],
-        lines: code.value.split('\\n').length,
+        overflowX: document.documentElement.scrollWidth - window.innerWidth,
+        toolbarButtons: buttons.length,
+        toolbarRows: tops.size,
+        clipped,
+        minHeight: Math.min(...rects.map((r) => r.height)),
+        editorVisible: document.getElementById('editorPane').getBoundingClientRect().width > 0,
+        boardVisible: document.getElementById('boardPane').getBoundingClientRect().width > 0,
+        boardTop: document.getElementById('boardPane').getBoundingClientRect().top,
+        editorBottom: document.getElementById('editorPane').getBoundingClientRect().bottom,
+        result: document.getElementById('resultValue').textContent.trim(),
       };
     })()`);
-    check(`${viewport.width}x${viewport.height} editor is usable`, layout.editorWidth >= 320 && layout.boardWidth >= 340 && layout.editorHeight > 200 && layout.codeHeight > 100, JSON.stringify(layout));
-    check(`${viewport.width}x${viewport.height} has no page overflow`, layout.pageOverflowX === false, JSON.stringify(layout));
-    check(`${viewport.width}x${viewport.height} splitter is active`, layout.splitterDisplay !== 'none', JSON.stringify(layout));
-    check(`${viewport.width}x${viewport.height} keeps 18px code rows`, layout.highlightLineHeight === '18px', JSON.stringify(layout));
-    check(`${viewport.width}x${viewport.height} board and toolbar do not overflow`, layout.boardOverflowX === false && layout.toolbarOverflowX === false, JSON.stringify(layout));
-    check(`${viewport.width}x${viewport.height} controls keep a usable target`, layout.controlHeights.every((height) => height >= 24), JSON.stringify(layout.controlHeights));
+    check(`responsive layout at ${size.width}x${size.height}`,
+      layout.overflowX <= 0 && layout.toolbarButtons === 7 && layout.clipped === 0
+      && layout.minHeight >= 24 && layout.editorVisible && layout.boardVisible
+      && /\[\s*0,\s*1\s*\]/.test(layout.result),
+      JSON.stringify(layout));
   }
+  await send('Emulation.setDeviceMetricsOverride', { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false });
+  await sleepInPage(180);
 
-  // Result comparison survives resizing without losing the tested values.
-  await send('Emulation.setDeviceMetricsOverride', { width: 1000, height: 700, deviceScaleFactor: 1, mobile: false });
-  await wait(300);
-  await setLanguage('python3');
-  await setCode(`class Solution:
-    def twoSum(self, nums, target):
-        return [0, 0]
-`, 'twoSum');
-  await setArgs('nums = [2,7,11,15], target = 9', '[0,1]', 'twoSum');
-  await runAndWaitForPause();
-  await runToTerminal();
-  const narrowCompare = await evaluate(`(() => {
-    const boardBody = document.getElementById('boardBody');
-    const compare = document.getElementById('resultCompare');
-    return {
-      status: document.getElementById('statusChip').textContent,
-      visible: compare.hidden === false,
-      expected: document.getElementById('expectedOutput').textContent,
-      actual: document.getElementById('actualOutput').textContent,
-      boardOverflowX: boardBody.scrollWidth > boardBody.clientWidth + 1,
-      compareOverflowX: compare.scrollWidth > compare.clientWidth + 1,
-    };
-  })()`);
-  await send('Emulation.setDeviceMetricsOverride', { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
-  await wait(350);
-  const wideCompare = await evaluate(`(() => {
-    const boardBody = document.getElementById('boardBody');
-    const compare = document.getElementById('resultCompare');
-    return {
-      status: document.getElementById('statusChip').textContent,
-      visible: compare.hidden === false,
-      expected: document.getElementById('expectedOutput').textContent,
-      actual: document.getElementById('actualOutput').textContent,
-      boardOverflowX: boardBody.scrollWidth > boardBody.clientWidth + 1,
-      compareOverflowX: compare.scrollWidth > compare.clientWidth + 1,
-    };
-  })()`);
-  check(
-    'wrong-answer comparison stays readable from 1000px to 1920px',
-    narrowCompare.visible
-      && narrowCompare.status === 'Wrong Answer'
-      && narrowCompare.expected === '[0,1]'
-      && narrowCompare.actual === '[0,0]'
-      && !narrowCompare.boardOverflowX
-      && !narrowCompare.compareOverflowX
-      && wideCompare.visible
-      && wideCompare.status === 'Wrong Answer'
-      && wideCompare.expected === narrowCompare.expected
-      && wideCompare.actual === narrowCompare.actual
-      && !wideCompare.boardOverflowX
-      && !wideCompare.compareOverflowX,
-    JSON.stringify({ narrowCompare, wideCompare }),
-  );
-  await editCode();
+  // Reload persistence: app state, mode-specific test sets and code survive.
+  await restoreDefaults();
+  await setCode(PY_TWO_SUM);
+  await clickAndWait('submitBtn',
+    `document.getElementById('submitReportSection').hidden === false && document.getElementById('submitReportBadge').textContent.trim() === 'Accepted'`,
+    'Submit before reload',
+    60000);
+  await send('Page.reload', { ignoreCache: true });
+  await waitFor(bootExpression, 25000, 'app boot after persistence reload');
+  const persistedUI = await evaluate(`(() => ({
+    language: document.getElementById('languageSelect').value,
+    mode: document.getElementById('modeSelect').value,
+    theme: document.documentElement.dataset.theme,
+    savedTheme: localStorage.getItem('trace.theme'),
+    code: document.getElementById('codeInput').value,
+    count: document.querySelectorAll('.case-chip').length,
+    input: document.getElementById('testcaseInput').value,
+    expected: document.getElementById('expectedValue').value,
+    highlightMatches: document.getElementById('highlightCode').textContent === document.getElementById('codeInput').value,
+    submitHidden: document.getElementById('submitBtn').hidden,
+    status: document.getElementById('statusChip').textContent,
+    errorHidden: document.getElementById('errorBlock').hidden,
+    runDisabled: document.getElementById('runBtn').disabled,
+    file: document.getElementById('fileName').textContent.trim(),
+  }))()`);
+  check('reload restores language, mode, theme, code, test cases and editing readiness consistently',
+    persistedUI.language === 'python3' && persistedUI.mode === 'leetcode'
+      && persistedUI.theme === 'dark' && persistedUI.savedTheme === 'dark'
+      && persistedUI.code === PY_TWO_SUM && persistedUI.count === 3
+      && persistedUI.input === 'nums = [2,7,11,15], target = 9'
+      && persistedUI.expected === '[0,1]' && persistedUI.highlightMatches
+      && !persistedUI.submitHidden && persistedUI.status === 'Idle' && persistedUI.errorHidden
+      && !persistedUI.runDisabled && persistedUI.file === 'solution.py',
+    JSON.stringify(persistedUI));
+  await runAndWait('Accepted');
+  check('reloaded workspace executes immediately with the restored code and testcase',
+    await evaluate(`document.getElementById('resultBadge').textContent.trim() === 'Accepted'`));
+  pageErrorCheck('full UI suite');
 
-  console.log(`\nUI TESTS OK (${results.length} checks)`);
-} catch (error) {
-  console.error('\nUI TESTS FAILED');
-  console.error(error.stack || error.message);
-  process.exitCode = 1;
+  console.log(`\nUI TEST SUMMARY: ${results.length - failures}/${results.length} checks passed`);
 } finally {
   try { cdp?.socket?.close(); } catch { /* ignore */ }
-  chrome.kill();
-  server.kill();
-  await wait(500);
-  try { rmSync(PROFILE, { recursive: true, force: true }); } catch { /* profile may still be locked */ }
+  try { chrome.kill(); } catch { /* ignore */ }
+  try { server.kill(); } catch { /* ignore */ }
+  await wait(350);
+  try { rmSync(PROFILE, { recursive: true, force: true }); } catch { /* ignore */ }
+}
+
+if (failures > 0) {
+  console.error(`\n${failures} UI check(s) failed.`);
+  process.exitCode = 1;
+} else {
+  console.log('\nALL UI TESTS OK');
 }

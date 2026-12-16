@@ -4,42 +4,51 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="dark" />
-  <title>TRACE — LeetCode Visual Debugger</title>
+  <title>TRACE — Visual Debugger</title>
+  <script>
+    // Resolve the theme before the first paint so neither Light nor Dark flashes
+    // the wrong palette on reload.
+    (function () {
+      try {
+        var saved = localStorage.getItem('trace.theme');
+        var theme = saved === 'light' || saved === 'dark' ? saved : 'dark';
+        document.documentElement.dataset.theme = theme;
+        document.documentElement.style.colorScheme = theme;
+      } catch (e) { /* storage unavailable: keep the dark default */ }
+    })();
+  </script>
   <link rel="stylesheet" href="/styles.css" />
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23ffa116'/%3E%3Cpath d='M7 21h4l3-9 4 13 3-7h4' stroke='%23221a10' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23202020'/%3E%3Cpath d='M8 9.5 14 16l-6 6.5M17 22.5h7' fill='none' stroke='%23ffa116' stroke-width='2.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='21' cy='9.5' r='2.2' fill='%23f4f6f8'/%3E%3Cpath d='M21 11.7v7' stroke='%23f4f6f8' stroke-width='2.1' stroke-linecap='round'/%3E%3C/svg%3E" />
 </head>
-<body>
-  <header class="topbar">
-    <div class="brand" aria-label="TRACE">
-      <span class="logo" aria-hidden="true">
-        <svg viewBox="0 0 32 32" width="22" height="22">
-          <path d="M5 22h5l3-10 4 14 3-8h5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+<body class="welcome-active">
+  <div id="welcomeOverlay" class="welcome-overlay" role="status" aria-label="Loading TRACE">
+    <div class="welcome-identity" aria-hidden="true">
+      <span id="introLogo" class="welcome-logo logo">
+        <svg viewBox="0 0 32 32" width="58" height="58">
+          <path class="logo-trace" d="M8 9.5 14 16l-6 6.5M17 22.5h7" fill="none" stroke="currentColor" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" />
+          <circle class="logo-node" cx="21" cy="9.5" r="2.2" />
+          <path class="logo-caret" d="M21 11.7v7" fill="none" stroke-width="2.1" stroke-linecap="round" />
         </svg>
       </span>
-      <span class="brand-name">TRACE</span>
-      <span class="brand-tag">visual debugger</span>
+      <span id="introName" class="welcome-name">TRACE</span>
+    </div>
+  </div>
+  <header class="topbar">
+    <div class="brand" aria-label="TRACE visual debugger">
+      <span id="headerLogo" class="logo" aria-hidden="true">
+        <svg viewBox="0 0 32 32" width="22" height="22">
+          <path class="logo-trace" d="M8 9.5 14 16l-6 6.5M17 22.5h7" fill="none" stroke="currentColor" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" />
+          <circle class="logo-node" cx="21" cy="9.5" r="2.2" />
+          <path class="logo-caret" d="M21 11.7v7" fill="none" stroke-width="2.1" stroke-linecap="round" />
+        </svg>
+      </span>
+      <span class="brand-copy">
+        <span id="headerName" class="brand-name">TRACE</span>
+        <span class="brand-tag">visual debugger</span>
+      </span>
     </div>
 
-    <div class="transport" role="toolbar" aria-label="Execution controls">
-      <button id="runBtn" class="tool-btn run" title="Run (Ctrl+Enter)" aria-label="Run">
-        <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M8 5.5v13l10-6.5z" fill="currentColor"/></svg>
-        <span>Run</span>
-      </button>
-      <button id="prevBtn" class="tool-btn" title="Previous state (Alt+←)" aria-label="Previous execution state" disabled>
-        <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M15 6l-7 6 7 6z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/></svg>
-        <span>Previous</span>
-      </button>
-      <button id="nextBtn" class="tool-btn" title="Step over (Alt+→)" aria-label="Next execution state" disabled>
-        <span>Next</span>
-        <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M9 6l7 6-7 6z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/></svg>
-      </button>
-      <button id="stopBtn" class="tool-btn stop" title="Stop the active session" aria-label="Stop" disabled>
-        <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><rect x="6.5" y="6.5" width="11" height="11" rx="1.6" fill="currentColor"/></svg>
-        <span>Stop</span>
-      </button>
-    </div>
-
-    <div class="topbar-right">
+    <div class="toolbar-fields">
       <label class="tool-field">
         <span>Language</span>
         <span class="select-wrap">
@@ -47,16 +56,61 @@
         </span>
       </label>
       <label class="tool-field">
-        <span>Entry method</span>
+        <span>Mode</span>
         <span class="select-wrap">
-          <select id="methodSelect" aria-label="Entry method"></select>
+          <select id="modeSelect" aria-label="Execution mode">
+            <option value="leetcode">LeetCode Mode</option>
+            <option value="standard">Standard Mode</option>
+          </select>
         </span>
       </label>
+    </div>
+
+    <div class="transport" role="toolbar" aria-label="Execution controls">
+      <button id="runBtn" class="tool-btn run" title="Run the selected test case to completion (Ctrl+Enter)" aria-label="Run">
+        <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M8 5.5v13l10-6.5z" fill="currentColor"/></svg>
+        <span>Run</span>
+      </button>
+      <button id="submitBtn" class="tool-btn submit" title="Evaluate all visible test cases locally. Nothing is sent to LeetCode." aria-label="Submit locally">
+        <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M5 12.5l4.2 4.2L19 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>Submit</span>
+      </button>
+      <button id="debugBtn" class="tool-btn debug" title="Start debugging and pause at the real entry point" aria-label="Debug">
+        <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M12 3v18M5 8l14 8M19 8L5 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="12" r="2.4" fill="currentColor"/></svg>
+        <span>Debug</span>
+      </button>
+      <span class="toolbar-divider" aria-hidden="true"></span>
+      <button id="prevBtn" class="tool-btn icon-text" title="Previous state (Left arrow while debugging)" aria-label="Previous execution state" disabled>
+        <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M15 6l-7 6 7 6z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/></svg>
+        <span>Previous</span>
+      </button>
+      <button id="nextBtn" class="tool-btn icon-text" title="Next state (Right arrow while debugging)" aria-label="Next execution state" disabled>
+        <span>Next</span>
+        <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M9 6l7 6-7 6z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/></svg>
+      </button>
+      <button id="stopBtn" class="tool-btn stop" title="Stop the active debug session" aria-label="Stop" disabled>
+        <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><rect x="6.5" y="6.5" width="11" height="11" rx="1.6" fill="currentColor"/></svg>
+        <span>Stop</span>
+      </button>
+    </div>
+
+    <div class="topbar-right">
       <div class="toolbar-state" aria-live="polite">
         <span id="statusChip" class="status-chip idle">Idle</span>
         <span id="positionChip" class="tool-meta">—</span>
         <span id="stepCounter" class="step-counter">Step 0 / 0</span>
       </div>
+      <button id="themeToggle" class="theme-toggle" type="button" aria-label="Switch theme" title="Toggle light/dark theme">
+        <svg class="theme-icon sun" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+          <circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.8"/>
+          <path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+        </svg>
+        <svg class="theme-icon moon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+          <path d="M20 15.2A8.2 8.2 0 0 1 8.8 4 8.2 8.2 0 1 0 20 15.2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+        </svg>
+        <span id="themeLabel" class="theme-label">Light</span>
+      </button>
+      <button id="helpToggle" class="theme-toggle help-toggle" type="button" aria-label="Open TRACE guide" title="Open the TRACE guide">Help</button>
     </div>
   </header>
 
@@ -70,27 +124,50 @@
           <span id="readonlyBadge" class="readonly-badge" hidden>Read only</span>
         </div>
         <div class="editor-head-right">
+          <button id="findToggle" class="btn find-toggle" type="button" aria-expanded="false" aria-controls="editorFind" title="Find or replace text (Ctrl+F)">Find</button>
           <span id="bpCount" class="pill">0 breakpoints</span>
           <button id="editCodeBtn" class="btn edit-code" type="button" hidden>Edit Code</button>
         </div>
+      </div>
+      <div id="editorFind" class="editor-find" hidden>
+        <input id="findInput" type="search" placeholder="Find in code" aria-label="Find in code" />
+        <input id="replaceInput" type="text" placeholder="Replace with" aria-label="Replace with" />
+        <button id="findNextBtn" class="btn" type="button">Next</button>
+        <button id="replaceBtn" class="btn" type="button">Replace</button>
+        <button id="replaceAllBtn" class="btn" type="button">All</button>
+        <button id="findClose" class="btn" type="button" aria-label="Close find">×</button>
       </div>
 
       <div class="testcase-bar">
         <div class="testcase-row">
           <span class="testcase-label">Test cases <span id="testcaseCount" class="case-count">0</span></span>
           <div id="testcaseList" class="testcase-chips" role="tablist" aria-label="Test cases"></div>
-          <button id="addTestcaseBtn" class="case-add" type="button" title="Add a custom test case" aria-label="Add a custom test case">+</button>
+          <div class="testcase-actions">
+            <button id="getTestcasesBtn" class="case-tool primary" type="button" title="Analyze the current code and suggest editable input examples">GET TEST CASES</button>
+            <button id="restoreTestcasesBtn" class="case-tool" type="button" title="Restore the default problem examples or no-input case">Restore</button>
+            <button id="addTestcaseBtn" class="case-add" type="button" title="Add a custom test case" aria-label="Add a custom test case">+</button>
+          </div>
         </div>
+        <div id="testcaseNotice" class="testcase-notice" role="status" hidden></div>
         <div class="args-row">
-          <label class="compact-field args-field">
+          <label id="argsField" class="compact-field args-field">
             <span class="compact-label">Arguments <span id="argsHint" class="args-hint"></span></span>
             <input id="testcaseInput" class="compact-input" spellcheck="false" autocomplete="off" placeholder="nums = [2,7,11,15], target = 9" aria-label="Arguments for the selected entry method" />
+          </label>
+          <label id="stdinField" class="compact-field args-field stdin-field" hidden>
+            <span class="compact-label">Stdin <span class="args-hint">program input</span></span>
+            <textarea id="stdinInput" class="compact-input compact-textarea" rows="2" spellcheck="false" autocomplete="off" placeholder="Input passed to standard input (optional)" aria-label="Standard input"></textarea>
+          </label>
+          <label id="cliArgsField" class="compact-field cli-field" hidden>
+            <span class="compact-label">CLI args</span>
+            <input id="cliArgsInput" class="compact-input" spellcheck="false" autocomplete="off" placeholder="e.g. --count 3 input.txt" aria-label="Command-line arguments" />
           </label>
           <label class="compact-field expected-field">
             <span class="compact-label">Expected <span id="expectedMatch" class="match-badge" hidden></span></span>
             <input id="expectedValue" class="compact-input" spellcheck="false" autocomplete="off" placeholder="Optional" aria-label="Expected output" />
           </label>
         </div>
+        <div id="testcaseRunInfo" class="testcase-run-info" hidden></div>
       </div>
 
       <div class="editor" id="editor">
@@ -99,6 +176,7 @@
         </div>
         <div class="code-area" id="codeArea">
           <div class="current-line" id="currentLine" hidden></div>
+          <div id="diagHighlight" class="diag-highlight" hidden></div>
           <pre class="highlight" id="highlight" aria-hidden="true"><code id="highlightCode"></code></pre>
           <textarea id="codeInput" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" wrap="off" aria-label="Solution code"></textarea>
         </div>
@@ -148,22 +226,50 @@
           </div>
         </div>
 
+        <section id="submitReportSection" class="board-section submit-section" aria-labelledby="submitReportHeading" hidden>
+          <div class="section-head">
+            <div class="section-heading-group">
+              <h2 id="submitReportHeading">Submission results</h2>
+              <span id="submitReportBadge" class="result-badge" hidden></span>
+            </div>
+            <span id="submitReportMeta" class="section-meta"></span>
+          </div>
+          <div id="submitReportBody" class="submit-report-body"></div>
+        </section>
+
         <section id="errorBlock" class="board-section status-section error-section" aria-labelledby="errorHeading" hidden>
           <div class="section-head">
             <div class="section-heading-group">
-              <h2 id="errorHeading">Execution report</h2>
+              <h2 id="errorHeading">Diagnostic</h2>
               <span id="errorBadge" class="result-badge error">Runtime Error</span>
             </div>
             <span id="errorMeta" class="section-meta"></span>
           </div>
           <div class="status-body">
             <p id="errorExplain" class="status-explain"></p>
+            <div id="diagSummary" class="diag-summary" hidden>
+              <div class="diag-meta-row">
+                <span id="diagType" class="diag-chip type"></span>
+                <span id="diagLocation" class="diag-chip location"></span>
+                <span id="diagOrigin" class="diag-chip origin"></span>
+              </div>
+              <div id="diagNav" class="diag-nav" hidden>
+                <button id="diagPrev" class="diag-nav-btn" type="button">← Previous error</button>
+                <span id="diagCount" class="diag-count">1 of 1</span>
+                <button id="diagNext" class="diag-nav-btn" type="button">Next error →</button>
+              </div>
+              <pre id="diagSource" class="diag-source" hidden></pre>
+            </div>
             <pre id="errorContext" class="status-context" hidden></pre>
             <p id="errorHint" class="status-hint" hidden></p>
-            <pre id="errorMessage" class="status-message" aria-label="Original error message"></pre>
+            <pre id="errorMessage" class="status-message" aria-label="Diagnostic message"></pre>
             <details id="errorDetails" class="status-details">
               <summary id="errorDetailsSummary">Technical details</summary>
               <pre id="errorTrace" class="error-trace"></pre>
+            </details>
+            <details id="errorStackDetails" class="status-details" hidden>
+              <summary>Stack trace</summary>
+              <pre id="errorStack" class="error-trace"></pre>
             </details>
           </div>
         </section>
@@ -212,21 +318,86 @@
         <section class="board-section" aria-labelledby="stdoutHeading">
           <div class="section-head">
             <h2 id="stdoutHeading">Standard output</h2>
+            <span id="stdoutMeta" class="section-meta"></span>
           </div>
           <pre id="stdout" class="stdout placeholder">No output yet.</pre>
+        </section>
+
+        <section id="stderrSection" class="board-section stderr-section" aria-labelledby="stderrHeading" hidden>
+          <div class="section-head">
+            <h2 id="stderrHeading">Standard error</h2>
+            <span id="stderrMeta" class="section-meta"></span>
+          </div>
+          <pre id="stderr" class="stdout stderr"></pre>
         </section>
 
       </div>
 
       <div class="board-foot">
         <span class="foot-dot" aria-hidden="true"></span>
-        <span id="sideHint" class="side-hint">Ready. Press Run to start a session.</span>
+        <span id="sideHint" class="side-hint">Ready. Press Run or Debug to start.</span>
         <span id="engineInfo" class="engine-info">Connecting…</span>
       </div>
     </section>
+    </div>
   </main>
 
+  <footer class="app-footer" aria-label="TRACE links">
+    <div class="footer-links">
+      <a id="footerGithub" class="footer-link is-unconfigured" aria-disabled="true" tabindex="-1" title="Configure the TRACE repository URL">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 .9a11.1 11.1 0 0 0-3.51 21.63c.56.1.76-.24.76-.54v-2.08c-3.1.67-3.76-1.32-3.76-1.32-.5-1.28-1.24-1.62-1.24-1.62-1.01-.69.08-.68.08-.68 1.12.08 1.71 1.15 1.71 1.15 1 1.7 2.62 1.21 3.26.93.1-.72.39-1.21.71-1.49-2.48-.28-5.09-1.24-5.09-5.52 0-1.22.44-2.22 1.15-3-.12-.28-.5-1.42.11-2.96 0 0 .94-.3 3.05 1.15a10.6 10.6 0 0 1 5.55 0c2.11-1.45 3.05-1.15 3.05-1.15.61 1.54.23 2.68.11 2.96.72.78 1.15 1.78 1.15 3 0 4.29-2.61 5.23-5.1 5.5.4.35.76 1.02.76 2.06v3.07c0 .3.2.65.77.54A11.1 11.1 0 0 0 12 .9Z"/></svg>
+        <span>GitHub</span>
+      </a>
+      <button id="footerShare" class="footer-link" type="button" title="Share TRACE">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3m0 0L7.5 7.5M12 3l4.5 4.5M5 12v7h14v-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>Share TRACE</span>
+      </button>
+      <button id="footerGuide" class="footer-link" type="button" title="Open the TRACE getting-started guide">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21zm0 0V21m3-13h9m-9 4h7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>Getting Started</span>
+      </button>
+      <a id="footerIssues" class="footer-link is-unconfigured" aria-disabled="true" tabindex="-1" title="Configure the TRACE repository URL">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 8 4 12l4 4m8-8 4 4-4 4m-3-10-2 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>Report an Issue</span>
+      </a>
+    </div>
+    <span class="footer-copyright">© 2026 TRACE. Built for learning.</span>
+  </footer>
+
   <div id="toastHost" class="toast-host" aria-live="polite"></div>
+
+  <div id="guideOverlay" class="guide-overlay" hidden>
+    <section id="guideDialog" class="guide-dialog" role="dialog" aria-modal="true" aria-labelledby="guideTitle">
+      <div class="guide-head">
+        <div>
+          <p class="guide-kicker">TRACE GUIDE</p>
+          <h2 id="guideTitle">Welcome to TRACE</h2>
+        </div>
+        <button id="guideClose" class="guide-close" type="button" aria-label="Close guide">×</button>
+      </div>
+      <p id="guideIntro" class="guide-intro">Your visual debugging workspace.</p>
+      <div class="guide-grid">
+        <article><strong>1. Write or paste code</strong><span>Use the editor on the left, then choose a language and execution mode.</span></article>
+        <article><strong>2. Add test cases</strong><span>Use the examples shown, Get Test Cases, or add your own input.</span></article>
+        <article><strong>3. Run or Debug</strong><span>Run completes your program. Debug lets you move through execution with Previous and Next.</span></article>
+        <article><strong>4. Read the board</strong><span>Watch variables, execution flow, data structures, output, and diagnostics on the right.</span></article>
+      </div>
+      <details class="guide-more">
+        <summary>Useful actions and shortcuts</summary>
+        <ul>
+          <li>Click a line number to add or remove a breakpoint.</li>
+          <li>Use Ctrl+Enter to run, Ctrl+F to find code, and Left/Right arrows while debugging.</li>
+          <li>Use Get Test Cases for editable examples, or + to add one yourself.</li>
+          <li>Click an expandable variable to inspect recorded object or collection values.</li>
+          <li>Switch themes with the Light/Dark button in the header.</li>
+        </ul>
+      </details>
+      <div class="guide-actions">
+        <button id="guideSkip" class="btn" type="button">Skip for now</button>
+        <button id="guideDone" class="btn primary" type="button">Start coding</button>
+      </div>
+    </section>
+  </div>
 
   <script src="/app.js" type="module"></script>
 </body>

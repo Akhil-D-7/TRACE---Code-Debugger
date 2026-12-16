@@ -1,27 +1,73 @@
 /* ==========================================================================
-   TRACE — Version 1 front-end
-   A zero-dependency LeetCode-style workspace with a visual execution board.
+   TRACE — Phase 4 front-end
+   A zero-dependency LeetCode-inspired workspace with a visual execution board.
+   All execution, test-case, theme, diagnostic and submission state lives in
+   one reducer store (web/store.js); this file renders and orchestrates it.
    ========================================================================== */
+import { createStore } from './store.js';
 
 const STORAGE_KEY = 'trace.v1';
 const LEGACY_STORAGE_KEY = 'leetscope.v1';
+const THEME_KEY = 'trace.theme';
+// Versioned so users who previously dismissed the older help card receive the
+// new getting-started experience once, without resetting it on every refresh.
+const GUIDE_KEY = 'trace.onboarding.seen.v2';
+// Ephemeral QA route: preview first-run UI without reading or writing the saved preference.
+const ONBOARDING_PREVIEW = new URLSearchParams(location.search).get('onboardingPreview') === '1';
+// Configure these after the public GitHub repository and Vercel hostname are finalized.
+const TRACE_CONFIG = Object.freeze({
+  repositoryUrl: '', // TODO: https://github.com/<owner>/<repository>
+  deployedUrl: '', // TODO: https://<deployment>.vercel.app
+});
 const LINE_H = 18;
 const PAD_Y = 12;
+const PAD_X = 16;
 const INDENT = '    ';
 const MIN_EDITOR_WIDTH = 320;
 const MIN_BOARD_WIDTH = 340;
 const SPLITTER_KEY_STEP = 24;
+const STANDARD = 'standard';
+const LEETCODE = 'leetcode';
+const DIAG = Object.freeze({
+  SYNTAX: 'Syntax Error',
+  COMPILE: 'Compilation Error',
+  RUNTIME: 'Runtime Error',
+  WRONG: 'Wrong Answer',
+  INVALID: 'Invalid Input',
+  TIMEOUT: 'Execution Timeout',
+  DEBUGGER: 'Internal Debugger Error',
+});
+const DIAG_CATEGORY_SET = new Set(Object.values(DIAG));
 
 const $ = (id) => document.getElementById(id);
 
 const els = {
+  welcomeOverlay: $('welcomeOverlay'),
+  welcomeBrand: $('welcomeBrand'),
+  welcomeLogo: $('introLogo'),
+  welcomeName: $('introName'),
   languageSelect: $('languageSelect'),
-  methodSelect: $('methodSelect'),
+  modeSelect: $('modeSelect'),
   runBtn: $('runBtn'),
+  submitBtn: $('submitBtn'),
+  debugBtn: $('debugBtn'),
   prevBtn: $('prevBtn'),
   nextBtn: $('nextBtn'),
   stopBtn: $('stopBtn'),
   editCodeBtn: $('editCodeBtn'),
+  themeToggle: $('themeToggle'),
+  themeLabel: $('themeLabel'),
+  helpToggle: $('helpToggle'),
+  footerGithub: $('footerGithub'),
+  footerIssues: $('footerIssues'),
+  footerShare: $('footerShare'),
+  footerGuide: $('footerGuide'),
+  guideOverlay: $('guideOverlay'),
+  guideDialog: $('guideDialog'),
+  guideClose: $('guideClose'),
+  guideSkip: $('guideSkip'),
+  guideDone: $('guideDone'),
+  guideIntro: $('guideIntro'),
   statusChip: $('statusChip'),
   positionChip: $('positionChip'),
   stepCounter: $('stepCounter'),
@@ -30,13 +76,30 @@ const els = {
   dirtyDot: $('dirtyDot'),
   readonlyBadge: $('readonlyBadge'),
   bpCount: $('bpCount'),
+  findToggle: $('findToggle'),
+  editorFind: $('editorFind'),
+  findInput: $('findInput'),
+  replaceInput: $('replaceInput'),
+  findNextBtn: $('findNextBtn'),
+  replaceBtn: $('replaceBtn'),
+  replaceAllBtn: $('replaceAllBtn'),
+  findClose: $('findClose'),
   modeBadge: $('modeBadge'),
   editorModeHint: $('editorModeHint'),
 
   testcaseList: $('testcaseList'),
   testcaseCount: $('testcaseCount'),
+  getTestcasesBtn: $('getTestcasesBtn'),
+  restoreTestcasesBtn: $('restoreTestcasesBtn'),
   addTestcaseBtn: $('addTestcaseBtn'),
+  testcaseNotice: $('testcaseNotice'),
+  testcaseRunInfo: $('testcaseRunInfo'),
+  argsField: $('argsField'),
+  stdinField: $('stdinField'),
+  cliArgsField: $('cliArgsField'),
   testcaseInput: $('testcaseInput'),
+  stdinInput: $('stdinInput'),
+  cliArgsInput: $('cliArgsInput'),
   expectedValue: $('expectedValue'),
   expectedMatch: $('expectedMatch'),
   argsHint: $('argsHint'),
@@ -53,6 +116,7 @@ const els = {
   gutterInner: $('gutterInner'),
   codeArea: $('codeArea'),
   currentLine: $('currentLine'),
+  diagHighlight: $('diagHighlight'),
 
   boardTitle: $('boardTitle'),
   boardStep: $('boardStep'),
@@ -61,6 +125,11 @@ const els = {
   snapshotBanner: $('snapshotBanner'),
   snapshotTitle: $('snapshotTitle'),
   snapshotDetail: $('snapshotDetail'),
+  submitReportSection: $('submitReportSection'),
+  submitReportHeading: $('submitReportHeading'),
+  submitReportBadge: $('submitReportBadge'),
+  submitReportMeta: $('submitReportMeta'),
+  submitReportBody: $('submitReportBody'),
   scopes: $('scopes'),
   scopeSummary: $('scopeSummary'),
   variablesEmpty: $('variablesEmpty'),
@@ -75,7 +144,12 @@ const els = {
   resultInputRow: $('resultInputRow'),
   compareNote: $('compareNote'),
   stdout: $('stdout'),
+  stdoutMeta: $('stdoutMeta'),
+  stderrSection: $('stderrSection'),
+  stderrMeta: $('stderrMeta'),
+  stderr: $('stderr'),
   errorBlock: $('errorBlock'),
+  errorHeading: $('errorHeading'),
   errorBadge: $('errorBadge'),
   errorExplain: $('errorExplain'),
   errorContext: $('errorContext'),
@@ -85,50 +159,244 @@ const els = {
   errorDetails: $('errorDetails'),
   errorDetailsSummary: $('errorDetailsSummary'),
   errorTrace: $('errorTrace'),
+  errorStackDetails: $('errorStackDetails'),
+  errorStack: $('errorStack'),
+  diagSummary: $('diagSummary'),
+  diagType: $('diagType'),
+  diagLocation: $('diagLocation'),
+  diagOrigin: $('diagOrigin'),
+  diagNav: $('diagNav'),
+  diagPrev: $('diagPrev'),
+  diagNext: $('diagNext'),
+  diagCount: $('diagCount'),
+  diagSource: $('diagSource'),
   sideHint: $('sideHint'),
   engineInfo: $('engineInfo'),
 
   toastHost: $('toastHost'),
 };
 
+function safeHttpsUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' ? url : null;
+  } catch { return null; }
+}
+
+function configureFooterLinks() {
+  const repository = safeHttpsUrl(TRACE_CONFIG.repositoryUrl);
+  const repositoryPath = repository?.pathname.replace(/\/+$/, '');
+  const links = [
+    [els.footerGithub, repository?.href],
+    [els.footerIssues, repository && repositoryPath ? new URL(`${repositoryPath}/issues`, repository.origin).href : null],
+  ];
+  for (const [link, href] of links) {
+    if (!link) continue;
+    if (href && new URL(href).hostname === 'github.com') {
+      link.href = href;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.removeAttribute('aria-disabled');
+      link.removeAttribute('tabindex');
+      link.classList.remove('is-unconfigured');
+    }
+  }
+}
+
+function deployedShareUrl() {
+  const configured = safeHttpsUrl(TRACE_CONFIG.deployedUrl);
+  if (configured) return configured.href;
+  if (location.protocol === 'https:' && location.hostname.endsWith('.vercel.app')) {
+    return `${location.origin}/`;
+  }
+  return null;
+}
+
+async function copyText(text) {
+  if (navigator.clipboard?.writeText && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const field = document.createElement('textarea');
+  field.value = text;
+  field.setAttribute('readonly', '');
+  field.style.position = 'fixed';
+  field.style.opacity = '0';
+  document.body.appendChild(field);
+  field.select();
+  const copied = document.execCommand('copy');
+  field.remove();
+  if (!copied) throw new Error('Clipboard is unavailable');
+}
+
+async function shareTrace() {
+  const url = deployedShareUrl();
+  if (!url) {
+    showToast('TRACE sharing is unavailable until the Vercel URL is configured.', 'info', 4500);
+    return;
+  }
+  const shareData = { title: 'TRACE', text: 'Try TRACE, a visual debugging workspace.', url };
+  if (navigator.share) {
+    try {
+      await navigator.share(shareData);
+      showToast('TRACE shared.', 'success', 2500);
+      return;
+    } catch (error) {
+      if (error?.name === 'AbortError') return;
+    }
+  }
+  try {
+    await copyText(url);
+    showToast('TRACE link copied.', 'success', 3000);
+  } catch {
+    showToast('Could not copy the TRACE link.', 'error', 4000);
+  }
+}
+
+let welcomeTimer = null;
+let welcomeFinished = false;
+function startWelcome(onDone) {
+  const overlay = els.welcomeOverlay;
+  const movingLogo = els.welcomeLogo;
+  const movingName = els.welcomeName;
+  const brand = document.querySelector('.topbar .brand');
+  const targetLogo = $('headerLogo');
+  const targetName = $('headerName');
+  if (!overlay || !movingLogo || !movingName || !brand || !targetLogo || !targetName) {
+    document.body.classList.remove('welcome-active');
+    onDone?.();
+    return;
+  }
+  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  const finish = () => {
+    if (welcomeFinished) return;
+    welcomeFinished = true;
+    clearTimeout(welcomeTimer);
+    movingLogo.getAnimations().forEach((animation) => animation.cancel());
+    movingName.getAnimations().forEach((animation) => animation.cancel());
+    movingLogo.style.cssText = '';
+    movingName.style.cssText = '';
+    movingLogo.style.opacity = '0';
+    movingName.style.opacity = '0';
+    overlay.classList.add('complete');
+    document.body.classList.remove('welcome-active');
+    welcomeTimer = setTimeout(() => { overlay.remove(); onDone?.(); }, reduced ? 0 : 180);
+  };
+  if (reduced) { finish(); return; }
+  const beginFlight = () => requestAnimationFrame(() => {
+    const sources = [movingLogo, movingName];
+    const targets = [targetLogo, targetName];
+    const start = sources.map((node) => node.getBoundingClientRect());
+    const destination = targets.map((node) => node.getBoundingClientRect());
+    const values = sources.map((node, i) => {
+      const a = start[i], b = destination[i];
+      return { dx: b.left - a.left, dy: b.top - a.top, sx: b.width / a.width, sy: b.height / a.height };
+    });
+    const duration = 1750;
+    const animations = sources.map((node, i) => {
+      const v = values[i];
+      const fromStyle = getComputedStyle(node);
+      const computed = getComputedStyle(targets[i]);
+      const toStyle = {
+        width: computed.width, height: computed.height,
+        borderRadius: computed.borderRadius,
+        fontSize: computed.fontSize, letterSpacing: computed.letterSpacing,
+        color: computed.color, backgroundColor: computed.backgroundColor,
+        borderColor: computed.borderColor, boxShadow: computed.boxShadow,
+      };
+      return node.animate([
+        {
+          transform: 'translate(0, 0) scale(1, 1)',
+          width: fromStyle.width, height: fromStyle.height,
+          borderRadius: fromStyle.borderRadius,
+          fontSize: fromStyle.fontSize, letterSpacing: fromStyle.letterSpacing,
+          color: fromStyle.color, backgroundColor: fromStyle.backgroundColor,
+          borderColor: fromStyle.borderColor, boxShadow: fromStyle.boxShadow,
+        },
+        {
+          transform: `translate(${v.dx}px, ${v.dy}px) scale(${v.sx}, ${v.sy})`,
+          width: toStyle.width, height: toStyle.height,
+          borderRadius: toStyle.borderRadius,
+          fontSize: toStyle.fontSize, letterSpacing: toStyle.letterSpacing,
+          color: toStyle.color, backgroundColor: toStyle.backgroundColor,
+          borderColor: toStyle.borderColor, boxShadow: toStyle.boxShadow,
+        },
+      ], { duration, easing: 'cubic-bezier(.65, 0, .35, 1)', fill: 'forwards' });
+    });
+    overlay.classList.add('flight');
+    Promise.allSettled(animations.map((animation) => animation.finished)).then(finish);
+    welcomeTimer = setTimeout(finish, duration + 500);
+  });
+  const entranceAnimations = overlay.querySelector('.welcome-identity')?.getAnimations() || [];
+  if (entranceAnimations.length) {
+    Promise.allSettled(entranceAnimations.map((animation) => animation.finished)).then(beginFlight);
+  } else {
+    beginFlight();
+  }
+}
+
+const initialTheme = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+const store = createStore({ theme: initialTheme });
+const getState = () => store.getState();
+const dispatch = (action) => store.dispatch(action);
+
 const app = {
   boot: null,
-  sessionId: null,
   language: 'python3',
   exampleId: 'two-sum',
   methods: [],
   method: '',
   params: [],
-  status: 'idle',
-  mode: 'editing',
-  busy: false,
-  stopped: false,
-  lastState: null,
-  viewState: null,
-  currentLine: null,
   codeByLang: {},
   autoCode: {},
   bpByLang: {},
   methodByLang: {},
   input: '',
   expected: '',
-  lastRun: null,
-  runToken: 0,
   scanToken: 0,
   queue: Promise.resolve(),
   ready: false,
-
+  suggesting: false,
   problem: null,
-  testcases: [],
-  activeTestcase: 0,
-
-  trace: [],
-  traceIndex: -1,
-  historyMode: false,
+  currentLine: null,
+  lastState: null,
 
   splitRatio: null,
   splitDragging: false,
 };
+
+/* Store-backed views used throughout the UI. The reducer is the single owner
+   of these values, so editor state, test cases, diagnostics and board always
+   describe the same run. */
+Object.defineProperties(app, {
+  theme: { get: () => getState().theme },
+  executionMode: { get: () => getState().executionMode },
+  testcases: { get: () => getState().testcaseSets[getState().executionMode].items },
+  activeTestcase: { get: () => getState().testcaseSets[getState().executionMode].active },
+  sessionId: { get: () => getState().session.id },
+  status: {
+    get: () => getState().session.status,
+    set: (value) => dispatch({ type: 'SESSION_STATUS', status: value }),
+  },
+  mode: { get: () => getState().session.mode },
+  busy: {
+    get: () => getState().session.busy,
+    set: (value) => dispatch({ type: 'SESSION_BUSY', busy: value }),
+  },
+  stopped: {
+    get: () => getState().session.stopped,
+    set: (value) => dispatch({ type: 'SESSION_STOPPED_FLAG', stopped: value }),
+  },
+  runKind: { get: () => getState().session.runKind },
+  runToken: { get: () => getState().session.runToken },
+  lastRun: { get: () => getState().session.lastRun },
+  trace: { get: () => getState().session.trace },
+  traceIndex: { get: () => getState().session.traceIndex },
+  historyMode: { get: () => getState().session.historyMode },
+  viewState: { get: () => getState().session.viewState },
+  activeDiagnostics: { get: () => getState().diagnostics.items },
+  diagIndex: { get: () => getState().diagnostics.activeIndex },
+});
 
 /* --------------------------------------------------------------------------
    storage
@@ -148,20 +416,28 @@ function save() {
   if (!app.ready) return;
   try {
     app.codeByLang[app.language] = els.codeInput.value;
-    app.input = els.testcaseInput.value;
-    app.expected = els.expectedValue.value;
+    const state = getState();
+    const currentSet = state.testcaseSets[state.executionMode];
+    const active = currentSet.items[currentSet.active];
+    if (active) {
+      app.input = active.input || '';
+      app.expected = active.expected || '';
+    }
     localStorage.setItem(STORAGE_KEY, JSON.stringify({
-      version: 3,
+      version: 4,
       language: app.language,
       exampleId: app.exampleId,
+      executionMode: state.executionMode,
       codeByLang: app.codeByLang,
-      input: app.input,
-      expected: app.expected,
       bpByLang: app.bpByLang,
       methodByLang: app.methodByLang,
       problem: trimProblem(app.problem),
-      testcases: app.testcases,
-      activeTestcase: app.activeTestcase,
+      testcaseSets: state.testcaseSets,
+      // Kept for older TRACE builds / migration only.
+      input: app.input,
+      expected: app.expected,
+      testcases: currentSet.items,
+      activeTestcase: currentSet.active,
     }));
   } catch { /* storage can be full or unavailable */ }
 }
@@ -169,6 +445,81 @@ function save() {
 function saveSoon() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(save, 350);
+}
+
+/* --------------------------------------------------------------------------
+   full light/dark theme
+   -------------------------------------------------------------------------- */
+let themeTimer = null;
+
+function updateThemeControl() {
+  if (!els.themeToggle) return;
+  const current = app.theme;
+  const target = current === 'dark' ? 'light' : 'dark';
+  els.themeLabel.textContent = target === 'light' ? 'Light' : 'Dark';
+  els.themeToggle.setAttribute('aria-label', `Switch to ${target} theme`);
+  els.themeToggle.title = `Switch to ${target} theme`;
+  els.themeToggle.setAttribute('aria-pressed', current === 'light' ? 'true' : 'false');
+}
+
+function applyTheme(theme, { animate = false, persist = true } = {}) {
+  const next = theme === 'light' ? 'light' : 'dark';
+  const current = document.documentElement.dataset.theme;
+  if (animate && next !== current && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    document.documentElement.classList.add('theme-transition');
+    clearTimeout(themeTimer);
+    themeTimer = setTimeout(() => document.documentElement.classList.remove('theme-transition'), 260);
+  }
+  document.documentElement.dataset.theme = next;
+  document.documentElement.style.colorScheme = next;
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (meta) meta.content = next;
+  dispatch({ type: 'THEME_SET', theme: next });
+  if (persist) {
+    try { localStorage.setItem(THEME_KEY, next); } catch { /* storage unavailable */ }
+  }
+  updateThemeControl();
+}
+
+function toggleTheme() {
+  applyTheme(app.theme === 'dark' ? 'light' : 'dark', { animate: true, persist: true });
+}
+
+function setGuideOpen(open, { firstRun = false } = {}) {
+  if (!els.guideOverlay) return;
+  els.guideOverlay.hidden = !open;
+  els.guideOverlay.classList.toggle('first-run', !!firstRun);
+  if (open) {
+    els.guideIntro.textContent = firstRun
+      ? 'Your visual debugging workspace.'
+      : 'Use this quick guide to find the editor, run controls, test cases, and execution board.';
+    els.guideDone.textContent = firstRun ? 'Start Coding' : 'Done';
+    els.guideClose.hidden = firstRun;
+    els.guideSkip.hidden = !firstRun;
+    els.guideDone.focus({ preventScroll: true });
+  }
+}
+
+function closeGuide({ remember = true } = {}) {
+  if (remember && !ONBOARDING_PREVIEW) {
+    try { localStorage.setItem(GUIDE_KEY, '1'); } catch { /* storage unavailable */ }
+  }
+  setGuideOpen(false);
+}
+
+function startCodingFromGuide() {
+  closeGuide();
+  els.codeInput?.focus({ preventScroll: true });
+}
+
+function maybeShowGuide() {
+  if (ONBOARDING_PREVIEW) {
+    setGuideOpen(true, { firstRun: true });
+    return;
+  }
+  try {
+    if (localStorage.getItem(GUIDE_KEY) !== '1') setGuideOpen(true, { firstRun: true });
+  } catch { setGuideOpen(true, { firstRun: true }); }
 }
 
 /* --------------------------------------------------------------------------
@@ -284,16 +635,83 @@ function newTestcaseId() {
   return 'tc_' + Math.random().toString(36).slice(2, 9);
 }
 
+/** Parse a compact CLI-argument string into argv tokens (quotes supported). */
+function parseCliArgs(text) {
+  const src = String(text ?? '');
+  const out = [];
+  let cur = '';
+  let quote = null;
+  let escaped = false;
+  let started = false;
+  for (const ch of src) {
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      started = true;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true;
+      started = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      started = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      started = true;
+    } else if (/\s/.test(ch)) {
+      if (started) {
+        out.push(cur);
+        cur = '';
+        started = false;
+      }
+    } else {
+      cur += ch;
+      started = true;
+    }
+  }
+  if (started || cur) out.push(cur);
+  return out;
+}
+
+function quoteCliArg(arg) {
+  const text = String(arg ?? '');
+  if (!text) return '""';
+  if (!/[\s"'\\]/.test(text)) return text;
+  return `"${text.replace(/(["\\])/g, '\\$1')}"`;
+}
+
+function formatCliArgs(args) {
+  return (Array.isArray(args) ? args : []).map(quoteCliArg).join(' ');
+}
+
 function normalizeTestcase(tc, i) {
   const source = tc.source === 'custom' ? 'custom'
     : tc.source === 'generated' ? 'generated'
       : 'official';
+  const args = Array.isArray(tc.args)
+    ? tc.args.map((a) => String(a ?? ''))
+    : parseCliArgs(tc.argsText ?? tc.cliArgs ?? '');
+  const argsText = tc.argsText != null ? String(tc.argsText) : formatCliArgs(args);
   return {
     id: tc.id || newTestcaseId(),
     name: tc.name || `Case ${i + 1}`,
     input: String(tc.input ?? ''),
+    stdin: String(tc.stdin ?? ''),
+    args,
+    argsText,
     expected: String(tc.expected ?? ''),
     source,
+    note: String(tc.note ?? ''),
+    status: tc.status || null,
+    actual: tc.actual == null ? null : String(tc.actual),
+    message: String(tc.message ?? ''),
+    exitCode: Number.isInteger(tc.exitCode) ? tc.exitCode : null,
   };
 }
 
@@ -304,49 +722,142 @@ function getActiveTestcase() {
 function buildTestcasesFromProblem(problem) {
   const examples = Array.isArray(problem?.examples) ? problem.examples : [];
   if (examples.length) {
-    return examples.map((ex, i) => ({
+    return examples.map((ex, i) => normalizeTestcase({
+      id: ex.id || newTestcaseId(),
       name: ex.name || `Example ${i + 1}`,
       input: ex.input || '',
+      stdin: '',
+      args: [],
       expected: ex.output || ex.expected || '',
       source: ex.source === 'generated' ? 'generated' : 'official',
-    }));
+      note: ex.source === 'generated'
+        ? 'Generated example. Verify the expected output.'
+        : 'Public example from the problem statement. It is not re-verified against edited code until you run.',
+    }, i));
   }
-  return [{
+  return [normalizeTestcase({
     name: 'Case 1',
     input: problem?.testcase || '',
+    stdin: '',
+    args: [],
     expected: problem?.expected || '',
-    source: 'official',
-  }];
+    source: 'custom',
+    note: 'No public examples were available; this editable case starts empty.',
+  }, 0)];
+}
+
+function defaultTestcasesForMode(mode) {
+  if (mode === STANDARD) {
+    return [normalizeTestcase({
+      name: 'Program run 1',
+      input: '',
+      stdin: '',
+      args: [],
+      expected: '',
+      source: 'custom',
+      note: 'Standard Mode program run. Stdin, CLI args and expected stdout are optional.',
+    }, 0)];
+  }
+  const problem = app.problem || problemFromExample(currentExample());
+  return buildTestcasesFromProblem(problem);
+}
+
+function showTestcaseNotice(message, tone = 'info') {
+  if (!message) {
+    els.testcaseNotice.hidden = true;
+    els.testcaseNotice.textContent = '';
+    els.testcaseNotice.className = 'testcase-notice';
+    return;
+  }
+  els.testcaseNotice.hidden = false;
+  els.testcaseNotice.className = `testcase-notice ${tone}`;
+  els.testcaseNotice.textContent = message;
+}
+
+function testcaseKey(tc, mode = app.executionMode) {
+  if (mode === STANDARD) {
+    return JSON.stringify([tc.stdin || '', tc.argsText || formatCliArgs(tc.args || []), tc.input || '']);
+  }
+  return JSON.stringify([tc.input || '']);
+}
+
+function updateArgsHint() {
+  if (app.executionMode === STANDARD) {
+    els.argsHint.textContent = '';
+    els.stdinInput.placeholder = 'Input passed to standard input (optional)';
+    els.cliArgsInput.placeholder = 'e.g. --count 3 input.txt';
+    return;
+  }
+  const selected = app.methods.find((m) => m.name === app.method);
+  const names = (selected?.params || []).map((p) => p.name).filter(Boolean);
+  if (names.length) {
+    els.argsHint.textContent = names.join(', ');
+    els.testcaseInput.placeholder = names.map((n) => `${n} = `).join(', ');
+  } else if (app.methods.length) {
+    els.argsHint.textContent = 'none';
+    els.testcaseInput.placeholder = 'No arguments needed';
+  } else {
+    els.argsHint.textContent = '';
+    els.testcaseInput.placeholder = 'Arguments, e.g. nums = [2,7,11,15], target = 9';
+  }
+}
+
+function renderTestcaseRunInfo() {
+  const tc = getActiveTestcase();
+  const hasInfo = !!(tc && (tc.status || tc.actual != null || tc.message));
+  els.testcaseRunInfo.hidden = !hasInfo;
+  if (!hasInfo) {
+    els.testcaseRunInfo.textContent = '';
+    els.testcaseRunInfo.className = 'testcase-run-info';
+    return;
+  }
+  const label = {
+    pass: 'Passed',
+    fail: 'Wrong output',
+    error: 'Execution error',
+    ran: 'Ran · no expected output',
+    running: 'Running…',
+  }[tc.status] || tc.status || 'Ran';
+  const lines = [`${tc.name}: ${label}`];
+  if (tc.status === 'running') lines.push('Executing this test case…');
+  if (tc.actual != null) lines.push(`Actual: ${tc.actual}`);
+  if (tc.message) lines.push(tc.message);
+  els.testcaseRunInfo.className = `testcase-run-info ${tc.status || ''}`.trim();
+  els.testcaseRunInfo.textContent = lines.join('\n');
 }
 
 function loadActiveTestcase() {
   const tc = getActiveTestcase();
   if (!tc) return;
-  els.testcaseInput.value = tc.input;
-  els.expectedValue.value = tc.expected;
-  app.input = tc.input;
-  app.expected = tc.expected;
+  els.testcaseInput.value = tc.input || '';
+  els.stdinInput.value = tc.stdin || '';
+  els.cliArgsInput.value = tc.argsText || formatCliArgs(tc.args || []);
+  els.expectedValue.value = tc.expected || '';
+  app.input = tc.input || '';
+  app.expected = tc.expected || '';
   els.expectedMatch.hidden = true;
   els.testcaseCount.textContent = String(app.testcases.length);
+  renderTestcaseRunInfo();
+  updateArgsHint();
 }
 
-function setTestcases(list, { active = 0 } = {}) {
-  app.testcases = (list || []).filter(Boolean).map(normalizeTestcase);
-  if (!app.testcases.length) {
-    app.testcases = [normalizeTestcase({ name: 'Case 1', input: '', expected: '' }, 0)];
-  }
-  app.activeTestcase = Math.max(0, Math.min(active, app.testcases.length - 1));
+function setTestcases(list, { active = 0, invalidate = true, notice } = {}) {
+  let items = (list || []).filter(Boolean).map(normalizeTestcase);
+  if (!items.length) items = defaultTestcasesForMode(app.executionMode);
+  items = items.slice(0, 50);
+  dispatch({ type: 'TESTCASE_SET', items, active });
   renderTestcases();
   loadActiveTestcase();
-  invalidateRun('Test case changed. Run to start a fresh session.');
+  if (notice !== undefined) showTestcaseNotice(notice, 'info');
+  if (invalidate) invalidateRun('Test case changed. Run to start a fresh session.');
 }
 
 function renderTestcases() {
   els.testcaseList.innerHTML = '';
   const srcTitles = {
-    official: 'Problem example',
+    official: 'Public problem example (from the loaded problem statement)',
     custom: 'Custom test case',
-    generated: 'Generated edge case',
+    generated: 'Suggested example generated by TRACE — verify input; expected output is not invented',
   };
   const locked = app.mode === 'debugging' || app.busy;
   app.testcases.forEach((tc, i) => {
@@ -355,11 +866,18 @@ function renderTestcases() {
     chip.setAttribute('aria-selected', i === app.activeTestcase ? 'true' : 'false');
     chip.tabIndex = locked ? -1 : 0;
     chip.classList.toggle('locked', locked);
-    chip.title = `${srcTitles[tc.source] || 'Test case'}: ${tc.name}`;
+    const infoBits = [srcTitles[tc.source] || 'Test case', tc.name];
+    if (tc.note) infoBits.push(tc.note);
+    if (tc.expected) infoBits.push(`Expected: ${tc.expected}`);
+    if (tc.actual != null) infoBits.push(`Actual: ${tc.actual}`);
+    if (tc.status) infoBits.push(`Status: ${tc.status}`);
+    chip.title = infoBits.join('\n');
     chip.append(el('span', `case-src ${tc.source}`));
     chip.append(el('span', 'case-name', tc.name));
     if (tc.status) {
-      const sym = tc.status === 'pass' ? '✓' : tc.status === 'fail' || tc.status === 'error' ? '✕' : '•';
+      const sym = tc.status === 'pass' ? '✓'
+        : tc.status === 'fail' || tc.status === 'error' ? '✕'
+          : tc.status === 'running' ? '…' : '•';
       chip.append(el('span', `case-status ${tc.status}`, sym));
     }
     const del = el('button', 'case-del', '×');
@@ -381,22 +899,24 @@ function renderTestcases() {
     els.testcaseList.appendChild(chip);
   });
   els.testcaseCount.textContent = String(app.testcases.length);
+  renderTestcaseRunInfo();
 }
 
 function selectTestcase(i) {
   if (app.mode === 'debugging' || app.busy) return;
   if (i === app.activeTestcase || !app.testcases[i]) return;
-  app.activeTestcase = i;
+  dispatch({ type: 'TESTCASE_SELECT', index: i, force: true });
   renderTestcases();
   loadActiveTestcase();
   invalidateRun('Test case changed. Run to start a fresh session.');
   save();
 }
 
-function renumberDefaultTestcases() {
-  app.testcases.forEach((tc, i) => {
+function renumberDefaultTestcases(items) {
+  items.forEach((tc, i) => {
     if (/^Case \d+$/.test(tc.name)) tc.name = `Case ${i + 1}`;
   });
+  return items;
 }
 
 function deleteTestcase(i) {
@@ -405,10 +925,13 @@ function deleteTestcase(i) {
     showToast('Keep at least one test case.', 'info');
     return;
   }
-  app.testcases.splice(i, 1);
-  if (app.activeTestcase >= app.testcases.length) app.activeTestcase = app.testcases.length - 1;
-  else if (app.activeTestcase > i) app.activeTestcase -= 1;
-  renumberDefaultTestcases();
+  const items = app.testcases.map((tc) => ({ ...tc }));
+  items.splice(i, 1);
+  let active = app.activeTestcase;
+  if (active >= items.length) active = items.length - 1;
+  else if (active > i) active -= 1;
+  renumberDefaultTestcases(items);
+  dispatch({ type: 'TESTCASE_SET', items, active });
   renderTestcases();
   loadActiveTestcase();
   invalidateRun('Test case deleted. Run to start a fresh session.');
@@ -420,27 +943,127 @@ function addTestcase() {
   const tc = normalizeTestcase({
     name: `Case ${app.testcases.length + 1}`,
     input: '',
+    stdin: '',
+    args: [],
+    argsText: '',
     expected: '',
     source: 'custom',
+    note: 'Custom test case. Expected output is optional; Run never invents it.',
   }, app.testcases.length);
-  app.testcases.push(tc);
-  app.activeTestcase = app.testcases.length - 1;
+  dispatch({ type: 'TESTCASE_ADD', tc });
+  showTestcaseNotice('');
   renderTestcases();
   loadActiveTestcase();
   invalidateRun('Custom test case added. Run when ready.');
   save();
-  els.testcaseInput.focus();
+  (app.executionMode === STANDARD ? els.stdinInput : els.testcaseInput).focus();
 }
 
 function updateActiveTestcaseFromEditor() {
   const tc = getActiveTestcase();
   if (!tc) return;
-  tc.input = els.testcaseInput.value;
-  tc.expected = els.expectedValue.value;
-  tc.status = null;
-  app.input = tc.input;
-  app.expected = tc.expected;
+  const argsText = els.cliArgsInput.value;
+  const patch = {
+    input: els.testcaseInput.value,
+    stdin: els.stdinInput.value,
+    argsText,
+    args: parseCliArgs(argsText),
+    expected: els.expectedValue.value,
+    status: null,
+    actual: null,
+    message: '',
+    exitCode: null,
+  };
+  dispatch({ type: 'TESTCASE_UPDATE', index: app.activeTestcase, patch });
+  app.input = patch.input;
+  app.expected = patch.expected;
+  renderTestcaseRunInfo();
   saveSoon();
+}
+
+function clearTestcaseStatuses() {
+  dispatch({ type: 'TESTCASE_CLEAR_STATUSES' });
+  renderTestcases();
+  renderTestcaseRunInfo();
+}
+
+function restoreTestcases() {
+  if (app.mode === 'debugging' || app.busy) return;
+  const items = defaultTestcasesForMode(app.executionMode);
+  const msg = app.executionMode === STANDARD
+    ? 'Restored the default empty Standard Mode program run.'
+    : (app.problem?.examples?.length
+      ? 'Restored public problem examples from the loaded problem statement. They are not re-verified against edited code.'
+      : 'Restored the default empty test case.');
+  dispatch({ type: 'TESTCASE_SET', items, active: 0 });
+  renderTestcases();
+  loadActiveTestcase();
+  showTestcaseNotice(msg, 'info');
+  invalidateRun('Test cases restored. Run to start a fresh session.');
+  save();
+  showToast(msg, 'info', 4200);
+}
+
+async function suggestTestcases() {
+  if (app.mode === 'debugging' || app.busy || app.suggesting) return;
+  app.suggesting = true;
+  updateControls();
+  showTestcaseNotice('Analysing the current code and types…', 'info');
+  try {
+    const res = await api('POST', '/api/testcases/suggest', {
+      language: app.language,
+      code: els.codeInput.value,
+      executionMode: app.executionMode,
+      mode: app.executionMode,
+    }, 20000);
+    const suggestions = Array.isArray(res.suggestions) ? res.suggestions : [];
+    if (!res.ok || !suggestions.length) {
+      const message = res.message || 'TRACE could not confidently infer input examples from the current code and types.';
+      showTestcaseNotice(message, 'warn');
+      showToast(res.ok ? 'No confident examples could be generated.' : message, res.ok ? 'warning' : 'error', 6500);
+      return;
+    }
+    const existing = app.testcases;
+    const keys = new Set(existing.map((tc) => testcaseKey(tc)));
+    const added = [];
+    for (const s of suggestions) {
+      const cand = normalizeTestcase({
+        id: newTestcaseId(),
+        name: s.name || `Suggested ${existing.length + added.length + 1}`,
+        input: s.input || '',
+        stdin: s.stdin || '',
+        args: Array.isArray(s.args) ? s.args : [],
+        argsText: s.argsText != null ? s.argsText : formatCliArgs(s.args || []),
+        expected: '',
+        source: 'generated',
+        note: s.reason || 'Generated from the current code and confident types. Editable; expected output is left blank.',
+      }, existing.length + added.length);
+      const key = testcaseKey(cand);
+      if (keys.has(key)) continue;
+      keys.add(key);
+      added.push(cand);
+    }
+    if (!added.length) {
+      showTestcaseNotice('The generated examples are already present in this mode. Edit them freely or run them as-is; expected outputs were not guessed.', 'info');
+      return;
+    }
+    const items = [...existing, ...added].slice(0, 50);
+    const firstNew = existing.length;
+    dispatch({ type: 'TESTCASE_SET', items, active: firstNew });
+    renderTestcases();
+    loadActiveTestcase();
+    const provenance = 'Suggested examples were generated from the current code and confident types. Verify inputs; expected outputs remain blank — nothing was fabricated.';
+    showTestcaseNotice(res.message ? `${res.message}\n${provenance}` : provenance, 'info');
+    invalidateRun('Suggested test cases added. Run to start a fresh session.');
+    save();
+  } catch (e) {
+    const message = e.message || 'GET TEST CASES failed.';
+    showTestcaseNotice(message, 'error');
+    showToast(message, 'error', 8000);
+  } finally {
+    app.suggesting = false;
+    updateControls();
+  }
 }
 
 /* --------------------------------------------------------------------------
@@ -454,33 +1077,21 @@ function updateTraceUI() {
 }
 
 function resetTrace() {
-  app.trace = [];
-  app.traceIndex = -1;
-  app.historyMode = false;
+  dispatch({ type: 'SESSION_TRACE_RESET' });
   updateTraceUI();
 }
 
 function pushTrace(state) {
   if (!state) return;
-  if (app.traceIndex < app.trace.length - 1) {
-    app.trace = app.trace.slice(0, app.traceIndex + 1);
-  }
-  const last = app.trace[app.trace.length - 1];
-  if (last !== state) app.trace.push(state);
-  app.traceIndex = app.trace.length - 1;
-  app.viewState = state;
-  app.historyMode = false;
+  dispatch({ type: 'SESSION_PUSH', token: app.runToken, state });
   updateTraceUI();
 }
 
 function goToTrace(i, { focus = false } = {}) {
   if (!app.trace.length) return;
   const idx = Math.max(0, Math.min(i, app.trace.length - 1));
-  const atLiveState = idx >= app.trace.length - 1;
-  app.traceIndex = idx;
-  app.viewState = app.trace[idx];
-  app.historyMode = !atLiveState;
-  applyState(app.viewState, { history: !atLiveState, focus });
+  if (idx !== app.traceIndex) dispatch({ type: 'HISTORY_MOVE', index: idx });
+  applyState(app.viewState, { history: app.historyMode, focus });
   if (app.historyMode) {
     setSideHint(`Viewing history: snapshot ${idx + 1} of ${app.trace.length}. The live session is unchanged.`);
   }
@@ -488,13 +1099,32 @@ function goToTrace(i, { focus = false } = {}) {
   updateControls();
 }
 
+function canPrevious() {
+  return !app.busy && app.traceIndex > 0;
+}
+
+function canNext() {
+  if (app.busy) return false;
+  const canHistoryNext = app.traceIndex < app.trace.length - 1;
+  const canLiveNext = !!app.sessionId && app.status === 'paused' && !app.historyMode && !app.stopped;
+  return canHistoryNext || canLiveNext;
+}
+
 function previousStep() {
-  if (app.busy) return;
-  if (app.traceIndex > 0) goToTrace(app.traceIndex - 1);
+  if (!canPrevious()) return;
+  goToTrace(app.traceIndex - 1);
 }
 
 function nextStep() {
-  if (app.busy) return;
+  if (!canNext()) {
+    // A terminal session has no live id, but its last snapshot remains a
+    // valid render target. Repaint it when Next is pressed at the boundary.
+    if (app.traceIndex === app.trace.length - 1 && app.viewState) {
+      applyState(app.viewState, { history: app.historyMode });
+      updateTraceUI();
+    }
+    return;
+  }
   if (app.traceIndex < app.trace.length - 1) {
     goToTrace(app.traceIndex + 1);
     return;
@@ -524,14 +1154,24 @@ async function api(method, path, body, timeoutMs = 30000) {
     if (!res.ok) {
       const err = new Error(json.error || `Request failed (${res.status})`);
       err.status = res.status;
-      if (json.phase) err.phase = json.phase;
+      for (const key of [
+        'code', 'category', 'phase', 'diagnostic', 'diagnostics', 'line', 'column',
+        'endLine', 'endColumn', 'file', 'origin', 'sourceExcerpt', 'details',
+        'stackTrace', 'errorType',
+      ]) {
+        if (json[key] !== undefined) err[key] = json[key];
+      }
+      err.payload = json;
       throw err;
     }
     return json;
   } catch (e) {
     if (e.name === 'AbortError') {
-      const timeout = new Error('The debugger did not respond in time. The program may be stuck in a long loop.');
+      const timeout = new Error('The debugger did not respond in time. The program may be stuck in a long loop or a blocking operation.');
       timeout.name = 'TimeoutError';
+      timeout.category = 'Execution Timeout';
+      timeout.errorType = 'TimeoutError';
+      timeout.phase = 'execution';
       throw timeout;
     }
     throw e;
@@ -673,10 +1313,68 @@ function scheduleEditorRender() {
   });
 }
 
+function currentDiagnostic() {
+  return app.activeDiagnostics[app.diagIndex] || null;
+}
+
+function diagLineNumber(diag) {
+  return diag && Number.isInteger(diag.line) && diag.line > 0 ? diag.line : null;
+}
+
+let charMeasureCanvas = null;
+function measureEditorCharWidth() {
+  try {
+    const cs = getComputedStyle(els.codeInput);
+    if (!charMeasureCanvas) charMeasureCanvas = document.createElement('canvas');
+    const ctx = charMeasureCanvas.getContext('2d');
+    ctx.font = `${cs.fontSize} ${cs.fontFamily}`;
+    return ctx.measureText('M').width || 7.8;
+  } catch {
+    return 7.8;
+  }
+}
+
+function applyDiagnosticHighlight() {
+  const diag = currentDiagnostic();
+  if (!els.diagHighlight) return;
+  const line = diagLineNumber(diag);
+  if (!line || line > editorLineCount()) {
+    els.diagHighlight.hidden = true;
+    els.diagHighlight.classList.remove('line-only');
+    return;
+  }
+  const top = PAD_Y + (line - 1) * LINE_H;
+  const hasCol = Number.isInteger(diag.column) && diag.column >= 0;
+  els.diagHighlight.hidden = false;
+  els.diagHighlight.classList.toggle('line-only', !hasCol);
+  els.diagHighlight.style.top = `${top}px`;
+  if (!hasCol) {
+    els.diagHighlight.style.left = '0px';
+    els.diagHighlight.style.width = '100%';
+  } else {
+    const cw = measureEditorCharWidth();
+    const startCol = Math.max(0, diag.column === 0 ? 0 : diag.column - 1);
+    let cols = 1;
+    const sameLineEnd = diag.endLine == null || diag.endLine === line;
+    if (sameLineEnd && Number.isInteger(diag.endColumn)) {
+      const endCol = Math.max(0, diag.endColumn === 0 ? 0 : diag.endColumn - 1);
+      if (endCol > startCol) cols = endCol - startCol;
+    }
+    els.diagHighlight.style.left = `${PAD_X + startCol * cw}px`;
+    els.diagHighlight.style.width = `${Math.max(4, cols * cw)}px`;
+  }
+  const left = els.codeInput.scrollLeft;
+  const topScroll = els.codeInput.scrollTop;
+  els.diagHighlight.style.transform = hasCol
+    ? `translate3d(${-left}px, ${-topScroll}px, 0)`
+    : `translate3d(0, ${-topScroll}px, 0)`;
+}
+
 function renderEditor() {
   const code = els.codeInput.value;
   els.highlightCode.innerHTML = highlightCode(code, app.language);
   renderGutter();
+  applyDiagnosticHighlight();
   syncScroll({ immediate: true });
 }
 
@@ -689,9 +1387,20 @@ function editorLineCount() {
 function renderGutter() {
   const count = editorLineCount();
   const bps = currentBpSet();
+  const diags = app.activeDiagnostics || [];
+  const diagLines = new Set();
+  for (const d of diags) {
+    const line = diagLineNumber(d);
+    if (line) diagLines.add(line);
+  }
+  const currentDiagLine = diagLineNumber(currentDiagnostic());
   const frag = document.createDocumentFragment();
   for (let i = 1; i <= count; i++) {
-    const row = el('div', 'gutter-line' + (bps.has(i) ? ' has-bp' : '') + (app.currentLine === i ? ' current' : ''));
+    const row = el('div', 'gutter-line'
+      + (bps.has(i) ? ' has-bp' : '')
+      + (app.currentLine === i ? ' current' : '')
+      + (diagLines.has(i) ? ' has-diag' : '')
+      + (currentDiagLine === i ? ' diag-current' : ''));
     row.dataset.line = String(i);
     row.appendChild(el('span', 'bp-dot'));
     row.appendChild(el('span', 'ln', String(i)));
@@ -710,6 +1419,11 @@ function applyScrollPosition() {
   els.gutterInner.style.transform = `translate3d(0, ${-top}px, 0)`;
   if (app.currentLine) {
     els.currentLine.style.transform = `translate3d(0, ${-top}px, 0)`;
+  }
+  if (els.diagHighlight && !els.diagHighlight.hidden) {
+    els.diagHighlight.style.transform = els.diagHighlight.classList.contains('line-only')
+      ? `translate3d(0, ${-top}px, 0)`
+      : `translate3d(${-left}px, ${-top}px, 0)`;
   }
 }
 
@@ -752,8 +1466,9 @@ function splitAvailableWidth() {
 }
 
 function splitBounds(available = splitAvailableWidth()) {
-  const minEditor = Math.min(MIN_EDITOR_WIDTH, Math.max(0, available - MIN_BOARD_WIDTH));
-  const maxEditor = Math.max(minEditor, available - MIN_BOARD_WIDTH);
+  const minEditor = Math.min(MIN_EDITOR_WIDTH, Math.max(0, available / 2));
+  const minBoard = Math.min(MIN_BOARD_WIDTH, Math.max(0, available - minEditor));
+  const maxEditor = Math.max(minEditor, available - minBoard);
   return { available, minEditor, maxEditor };
 }
 
@@ -772,7 +1487,7 @@ function setSplitWidth(width, { remember = true } = {}) {
   if (!els.workspace || !els.editorPane) return;
   const bounds = splitBounds();
   if (!bounds.available) return;
-  const next = Math.max(bounds.minEditor, Math.min(bounds.maxEditor, width));
+  const next = Math.max(bounds.minEditor, Math.min(bounds.maxEditor, Number(width) || 0));
   els.workspace.style.setProperty('--editor-width', `${Math.round(next)}px`);
   if (remember) app.splitRatio = next / bounds.available;
   updateSplitterAria(next, bounds);
@@ -804,10 +1519,15 @@ function applySplitterOnResize() {
   setSplitWidth(app.splitRatio * splitAvailableWidth(), { remember: false });
 }
 
-function endSplitDrag(pointerId) {
+function endSplitDrag(pointerId, finalX) {
   if (!splitDrag) return;
   if (pointerId != null && splitDrag.pointerId !== pointerId) return;
+  if (Number.isFinite(finalX)) splitDrag.latestX = finalX;
   const capturedId = splitDrag.pointerId;
+  if (splitDrag.frameId) cancelAnimationFrame(splitDrag.frameId);
+  if (Number.isFinite(splitDrag.latestX)) {
+    setSplitWidth(splitDrag.startWidth + splitDrag.latestX - splitDrag.startX);
+  }
   splitDrag = null;
   app.splitDragging = false;
   document.body.classList.remove('resizing-panes');
@@ -830,6 +1550,8 @@ function initPaneSplitter() {
       pointerId: e.pointerId,
       startX: e.clientX,
       startWidth,
+      latestX: e.clientX,
+      frameId: 0,
     };
     app.splitDragging = true;
     app.splitRatio = available ? startWidth / available : 0.5;
@@ -842,10 +1564,17 @@ function initPaneSplitter() {
   splitter.addEventListener('pointermove', (e) => {
     if (!splitDrag || e.pointerId !== splitDrag.pointerId) return;
     e.preventDefault();
-    setSplitWidth(splitDrag.startWidth + e.clientX - splitDrag.startX);
+    splitDrag.latestX = e.clientX;
+    if (!splitDrag.frameId) {
+      splitDrag.frameId = requestAnimationFrame(() => {
+        if (!splitDrag) return;
+        splitDrag.frameId = 0;
+        setSplitWidth(splitDrag.startWidth + splitDrag.latestX - splitDrag.startX);
+      });
+    }
   });
 
-  splitter.addEventListener('pointerup', (e) => endSplitDrag(e.pointerId));
+  splitter.addEventListener('pointerup', (e) => endSplitDrag(e.pointerId, e.clientX));
   splitter.addEventListener('pointercancel', (e) => endSplitDrag(e.pointerId));
   splitter.addEventListener('lostpointercapture', (e) => endSplitDrag(e.pointerId));
 
@@ -938,7 +1667,10 @@ function onCodeInput() {
   if (app.mode === 'debugging') return;
   app.codeByLang[app.language] = els.codeInput.value;
   els.dirtyDot.hidden = !isDirtyNow();
-  if (app.sessionId || app.trace.length) {
+  showTestcaseNotice('');
+  const hasResults = app.testcases.some((tc) => tc.status || tc.actual != null || tc.message);
+  if (hasResults) clearTestcaseStatuses();
+  if (app.sessionId || app.trace.length || getState().submit.summary) {
     invalidateRun('Code changed. The previous execution history was cleared.');
   }
   scheduleEditorRender();
@@ -1104,46 +1836,8 @@ function applyMethods(methods) {
   const remembered = app.methodByLang[app.language];
   app.method = names.includes(remembered) ? remembered : (names[0] || '');
   if (app.method) app.methodByLang[app.language] = app.method;
-  populateMethodSelect();
   updateArgsHint();
   updateControls();
-}
-
-function populateMethodSelect() {
-  els.methodSelect.innerHTML = '';
-  if (!app.methods.length) {
-    const opt = el('option', null, 'No entry point');
-    opt.disabled = true;
-    opt.selected = true;
-    els.methodSelect.appendChild(opt);
-    return;
-  }
-  for (const m of app.methods) {
-    const signature = `${m.name}(${(m.params || []).map((p) => p.name).join(', ')})`;
-    const opt = el('option', null, signature);
-    opt.value = m.name;
-    els.methodSelect.appendChild(opt);
-  }
-  if (app.methods.some((m) => m.name === app.method)) els.methodSelect.value = app.method;
-  else {
-    app.method = app.methods[0].name;
-    els.methodSelect.value = app.method;
-  }
-}
-
-function updateArgsHint() {
-  const selected = app.methods.find((m) => m.name === app.method);
-  const names = (selected?.params || []).map((p) => p.name).filter(Boolean);
-  if (names.length) {
-    els.argsHint.textContent = names.join(', ');
-    els.testcaseInput.placeholder = names.map((n) => `${n} = `).join(', ');
-  } else if (app.methods.length) {
-    els.argsHint.textContent = 'none';
-    els.testcaseInput.placeholder = 'No arguments needed';
-  } else {
-    els.argsHint.textContent = '';
-    els.testcaseInput.placeholder = 'Arguments, e.g. nums = [2,7,11,15], target = 9';
-  }
 }
 
 /* --------------------------------------------------------------------------
@@ -1169,7 +1863,7 @@ function setSideHint(text) {
 }
 
 function syncTestcaseLock() {
-  const locked = app.busy || app.mode === 'debugging';
+  const locked = app.busy || app.suggesting || app.mode === 'debugging';
   for (const chip of els.testcaseList.children) {
     chip.tabIndex = locked ? -1 : 0;
     chip.classList.toggle('locked', locked);
@@ -1179,23 +1873,29 @@ function syncTestcaseLock() {
 }
 
 function updateControls() {
-  const busy = app.busy;
+  const busy = app.busy || app.suggesting;
   const locked = app.mode === 'debugging';
-  const total = app.trace.length;
-  const canHistoryNext = app.traceIndex < total - 1;
-  const canLiveNext = !!app.sessionId && app.status === 'paused' && !app.historyMode && !app.stopped;
+  const standard = app.executionMode === STANDARD;
 
-  els.runBtn.disabled = busy;
-  els.prevBtn.disabled = busy || app.traceIndex <= 0;
-  els.nextBtn.disabled = busy || (!canHistoryNext && !canLiveNext);
+  if (els.modeSelect) els.modeSelect.value = app.executionMode;
+  els.runBtn.disabled = busy || locked;
+  els.submitBtn.hidden = standard;
+  els.submitBtn.disabled = busy || standard || locked;
+  els.debugBtn.disabled = busy || locked;
+  els.prevBtn.disabled = !canPrevious();
+  els.nextBtn.disabled = !canNext();
   els.stopBtn.disabled = busy || !app.sessionId;
   els.editCodeBtn.disabled = busy;
 
   els.languageSelect.disabled = busy || locked;
-  els.methodSelect.disabled = busy || locked || !app.methods.length;
-  els.testcaseInput.disabled = busy || locked;
+  els.modeSelect.disabled = busy || locked;
+  els.testcaseInput.disabled = busy || locked || standard;
+  els.stdinInput.disabled = busy || locked;
+  els.cliArgsInput.disabled = busy || locked || !standard;
   els.expectedValue.disabled = busy || locked;
   els.addTestcaseBtn.disabled = busy || locked;
+  els.restoreTestcasesBtn.disabled = busy || locked;
+  els.getTestcasesBtn.disabled = busy || locked || app.suggesting;
   if (els.codeInput) els.codeInput.readOnly = locked;
 
   syncTestcaseLock();
@@ -1205,7 +1905,7 @@ function updateControls() {
 }
 
 function setMode(mode) {
-  app.mode = mode === 'debugging' ? 'debugging' : 'editing';
+  dispatch({ type: 'SESSION_MODE', mode: mode === 'debugging' ? 'debugging' : 'editing' });
   const locked = app.mode === 'debugging';
   els.readonlyBadge.hidden = !locked;
   els.editCodeBtn.hidden = !locked;
@@ -1215,7 +1915,9 @@ function setMode(mode) {
   }
   els.editorModeHint.textContent = locked
     ? 'Code is read-only. Choose Edit Code to make changes.'
-    : 'Write or paste your solution.';
+    : (app.executionMode === STANDARD
+      ? 'Standard Mode runs the complete program entry point.'
+      : 'Write or paste your solution.');
   renderTestcases();
   updateControls();
 }
@@ -1282,15 +1984,21 @@ function renderBoardStatus(state, { history = false } = {}) {
   }
 
   if (state.status === 'finished') {
-    const compare = compareRunOutput(state.result, runExpected());
+    const compare = compareStateOutput(state, runExpected());
     const hasVars = (state.scopes || []).some((scope) => scope.variables?.length);
-    const resultNote = hasVars ? 'The returned value and final variables are shown below.' : 'The returned value is shown below.';
+    const resultNote = hasVars ? 'The returned value or output and final variables are shown below.' : 'The returned value or output is shown below.';
     if (compare?.ok === true) {
       els.boardTitle.textContent = 'Accepted';
-      setBoardBanner('finished', 'Output matches the expected value', resultNote);
+      setBoardBanner('finished', 'Output matches the expected output', resultNote);
     } else if (compare?.ok === false) {
       els.boardTitle.textContent = 'Wrong Answer';
-      setBoardBanner('wrong', 'Your output differs from the expected value', 'Review the expected and actual values below, then edit and run again.');
+      setBoardBanner('wrong', 'Your output differs from the expected output', 'Review the expected and actual values below, then edit and run again.');
+    } else if (isStandardRun() && Number.isInteger(state.exitCode) && state.exitCode !== 0) {
+      els.boardTitle.textContent = 'Program exited';
+      setBoardBanner('error', `Process exited with code ${state.exitCode}`, 'The exit status and output are shown below. No exception diagnostic was reported.');
+    } else if (isStandardRun()) {
+      els.boardTitle.textContent = 'Execution finished';
+      setBoardBanner('finished', 'Program completed', `${state.exitCode == null ? '' : `Exit code ${state.exitCode}. `}${hasVars ? 'Final program variables are shown below.' : 'Standard output is shown below.'}`);
     } else {
       els.boardTitle.textContent = 'Execution finished';
       setBoardBanner('finished', 'Run complete', hasVars ? 'The result and final variables are shown below.' : 'The result is shown below.');
@@ -1302,14 +2010,14 @@ function renderBoardStatus(state, { history = false } = {}) {
     els.boardTitle.textContent = 'Execution stopped';
     setBoardBanner(
       'error',
-      state.error?.message ? 'The program raised an error' : 'The program stopped with an error',
-      'See the execution report below for the original message and any available source location.',
+      'The execution stopped with a diagnostic',
+      'See the execution report below for the category, original message, location and technical details.',
     );
     return;
   }
 
   if (state.status === 'paused') {
-    const reason = state.reason === 'entry' ? 'Paused at method entry'
+    const reason = state.reason === 'entry' ? 'Paused at entry'
       : state.reason === 'exception' ? 'Paused on an exception'
         : state.reason === 'breakpoint' ? 'Paused on a breakpoint'
           : 'Execution paused';
@@ -1330,9 +2038,60 @@ function renderBoardStatus(state, { history = false } = {}) {
 /* --------------------------------------------------------------------------
    session lifecycle
    -------------------------------------------------------------------------- */
+function ensureRuntimeReady() {
+  const meta = langMeta(app.language);
+  if (!meta || !meta.adapter) {
+    showToast('This language does not have a debugger engine yet.', 'error');
+    return false;
+  }
+  if (!meta.runtime?.available) {
+    showToast(`${meta.label} runtime was not found on PATH.`, 'error');
+    return false;
+  }
+  return true;
+}
+
+function buildRunContext(tc) {
+  const mode = app.executionMode;
+  const standard = mode === STANDARD;
+  const args = standard
+    ? (Array.isArray(tc.args) ? tc.args.map(String) : parseCliArgs(tc.argsText ?? ''))
+    : [];
+  return {
+    language: app.language,
+    executionMode: mode,
+    method: mode === LEETCODE ? (app.method || '') : '',
+    input: mode === LEETCODE ? String(tc.input ?? '') : '',
+    stdin: standard ? String(tc.stdin ?? '') : '',
+    cliArgs: args,
+    expected: String(tc.expected ?? ''),
+    testcaseId: tc.id || '',
+    testcaseName: tc.name || '',
+    code: els.codeInput.value,
+  };
+}
+
+function sessionRequestBody(ctx, { breakpoints = [] } = {}) {
+  const body = {
+    language: ctx.language,
+    code: ctx.code,
+    mode: ctx.executionMode,
+    executionMode: ctx.executionMode,
+    breakpoints,
+  };
+  if (ctx.executionMode === LEETCODE) {
+    body.input = ctx.input;
+    if (ctx.method) body.method = ctx.method;
+  } else {
+    body.stdin = ctx.stdin;
+    body.cliArgs = ctx.cliArgs;
+  }
+  return body;
+}
+
 async function disposeSessionInternal() {
   const id = app.sessionId;
-  app.sessionId = null;
+  dispatch({ type: 'SESSION_ID_SET', id: null });
   if (id) {
     try { await api('DELETE', `/api/sessions/${id}`, undefined, 10000); } catch { /* ignore */ }
   }
@@ -1340,111 +2099,199 @@ async function disposeSessionInternal() {
 
 function endSession() {
   const id = app.sessionId;
-  app.sessionId = null;
+  dispatch({ type: 'SESSION_ID_SET', id: null });
   if (id) api('DELETE', `/api/sessions/${id}`, undefined, 10000).catch(() => {});
   updateControls();
 }
 
-/** Drop the live session and recorded history when the input it ran on changes. */
+/** Drop the live session, snapshots, diagnostics and submission report when
+    the code or input it ran on changes. A stale async response carries an old
+    run token and can no longer mutate the store. */
 function invalidateRun(hint = 'Input changed. Run to start a fresh session.') {
-  if (app.busy) return;
-  app.runToken += 1;
-  app.lastRun = null;
-  if (app.sessionId) endSession();
-  app.stopped = false;
-  if (!app.trace.length && app.status === 'idle' && app.mode === 'editing') {
-    setSideHint(hint);
-    return;
-  }
-  resetTrace();
+  if (app.busy || app.suggesting) return;
+  const oldId = app.sessionId;
+  dispatch({ type: 'SESSION_INVALIDATE' });
+  if (oldId) api('DELETE', `/api/sessions/${oldId}`, undefined, 10000).catch(() => {});
   resetInspection();
-  setStatus('idle', 'Idle');
+  setStatusChip('idle', 'Idle');
   setSideHint(hint);
   updateControls();
 }
 
-async function startSession() {
-  if (app.busy) return;
-  const meta = langMeta(app.language);
-  if (!meta || !meta.adapter) {
-    showToast('This language does not have a debugger engine yet.', 'error');
-    return;
+function computeTestcaseOutcome(tc, state, ctx = app.lastRun) {
+  if (!tc || !state) return null;
+  const standard = ctx?.executionMode === STANDARD
+    || (!ctx && app.executionMode === STANDARD);
+  const expected = String(tc.expected ?? '').trim();
+  let actual = null;
+  if (state.status === 'finished') {
+    if (standard) actual = String(state.stdout ?? '');
+    else if (state.result && typeof state.result === 'object') actual = fmtValue(resultValueOf(state.result));
+  } else if (state.status === 'error') {
+    if (standard && state.stdout) actual = String(state.stdout);
+    else if (!standard && state.result && typeof state.result === 'object') actual = fmtValue(resultValueOf(state.result));
   }
-  if (!meta.runtime?.available) {
-    showToast(`${meta.label} runtime was not found on PATH.`, 'error');
-    return;
+  if (state.status === 'error') {
+    const diag = collectDiagnostics(state, state.error)[0];
+    const category = diag?.category || inferDiagnosticCategory(state.error, state);
+    const message = diag?.message || state.error?.message || 'Execution stopped with a diagnostic.';
+    return {
+      status: 'error',
+      actual,
+      message: `${category}: ${message}`,
+      exitCode: Number.isInteger(state.exitCode) ? state.exitCode : null,
+    };
   }
+  if (state.status !== 'finished') return null;
+  const exitCode = Number.isInteger(state.exitCode) ? state.exitCode : null;
+  if (!expected) {
+    const extra = standard && exitCode != null && exitCode !== 0 ? `Exit code ${exitCode}. ` : '';
+    return {
+      status: 'ran',
+      actual,
+      message: `${extra}No expected output was provided; comparison skipped.`,
+      exitCode,
+    };
+  }
+  const ok = normalizeCompareText(actual ?? '') === normalizeCompareText(expected);
+  return {
+    status: ok ? 'pass' : 'fail',
+    actual,
+    message: ok ? 'Matches expected output (whitespace-insensitive).' : `Expected ${expected}`,
+    exitCode,
+  };
+}
+
+function recordActiveTestcaseOutcome(state, ctx = app.lastRun) {
+  if (!state) return;
+  const tc = getActiveTestcase();
+  if (!tc) return;
+  if (ctx?.testcaseId && tc.id !== ctx.testcaseId) return;
+  const outcome = computeTestcaseOutcome(tc, state, ctx);
+  if (!outcome) return;
+  dispatch({ type: 'TESTCASE_STATUS', index: app.activeTestcase, patch: outcome });
+  renderTestcases();
+  save();
+}
+
+async function startRun(kind = 'run') {
+  if (app.busy || app.suggesting) return;
+  if (!ensureRuntimeReady()) return;
 
   updateActiveTestcaseFromEditor();
-  app.busy = true;
-  app.stopped = false;
-  const runToken = ++app.runToken;
+  const tc = getActiveTestcase();
+  if (!tc) { showToast('Add a test case first.', 'info'); return; }
+  const ctx = buildRunContext(tc);
+  const index = app.activeTestcase;
+  const token = dispatch({
+    type: 'SESSION_BEGIN',
+    runKind: kind,
+    lock: kind === 'debug',
+    lastRun: ctx,
+  }).session.runToken;
+
+  if (kind === 'debug') setMode('debugging');
+  else setMode('editing');
   resetInspection();
-  resetTrace();
-  setMode('debugging');
-  setRunning('Starting debugger…');
-  els.boardTitle.textContent = 'Starting session';
-  setBoardBanner('paused', 'Preparing the debugger', 'Creating a fresh session from the selected test case.');
+  showTestcaseNotice('');
+  dispatch({
+    type: 'TESTCASE_STATUS',
+    index,
+    patch: { status: 'running', actual: null, message: '', exitCode: null },
+  });
+  renderTestcases();
+  setRunning(kind === 'debug' ? 'Starting debugger…' : 'Running…');
+  els.boardTitle.textContent = kind === 'debug' ? 'Starting debug session' : 'Running test case';
+  setBoardBanner(
+    'paused',
+    kind === 'debug' ? 'Preparing the debugger' : 'Executing to completion',
+    kind === 'debug'
+      ? 'Creating a fresh session and pausing at the real entry point.'
+      : 'Running the selected test case. Breakpoints are ignored when running to completion.',
+  );
   updateControls();
 
-  const code = els.codeInput.value;
-  const activeTestcase = getActiveTestcase();
-  const input = activeTestcase?.input ?? els.testcaseInput.value;
-  const breakpoints = Array.from(currentBpSet()).sort((a, b) => a - b);
-  const method = app.method || undefined;
-  app.lastRun = {
-    language: app.language,
-    method: method || '',
-    input,
-    expected: app.expected || '',
-    testcaseName: activeTestcase?.name || '',
-    code,
-  };
+  const breakpoints = kind === 'debug'
+    ? Array.from(currentBpSet()).sort((a, b) => a - b)
+    : [];
 
   try {
     await serial(async () => {
       await disposeSessionInternal();
-      const res = await api('POST', '/api/sessions', {
-        language: app.language,
-        code,
-        input,
-        breakpoints,
-        method,
-      }, 70000);
-      if (runToken !== app.runToken) return;
-      app.sessionId = res.sessionId;
+      if (token !== app.runToken) return;
+      const res = await api('POST', '/api/sessions', sessionRequestBody(ctx, { breakpoints }), 70000);
+      if (token !== app.runToken) {
+        if (res?.sessionId) api('DELETE', `/api/sessions/${res.sessionId}`, undefined, 10000).catch(() => {});
+        return;
+      }
+      dispatch({ type: 'SESSION_ATTACH', token, sessionId: res.sessionId, state: res.state });
       if (res.method) {
         app.method = res.method;
         app.methodByLang[app.language] = res.method;
       }
       if (Array.isArray(res.methods) && res.methods.length) applyMethods(res.methods);
       app.params = res.params || [];
-      pushTrace(res.state);
-      applyState(res.state, { focus: false });
+
+      if (kind === 'debug') {
+        applyState(res.state, { focus: false });
+        return;
+      }
+
+      let finalState = res.state;
+      let guard = 0;
+      while (finalState && finalState.status === 'paused' && guard++ < 500) {
+        if (token !== app.runToken) return;
+        const actionRes = await api('POST', `/api/sessions/${res.sessionId}/action`, {
+          action: 'resume',
+        }, 60000);
+        if (token !== app.runToken) return;
+        finalState = actionRes.state;
+      }
+      if (!finalState) throw new Error('No execution state was returned by the debugger.');
+      if (finalState.status === 'paused') {
+        const err = new Error('Execution exceeded the run-to-completion stepping safety limit.');
+        err.name = 'TimeoutError';
+        err.category = DIAG.TIMEOUT;
+        err.errorType = 'TimeoutError';
+        err.phase = 'execution';
+        throw err;
+      }
+
+      dispatch({ type: 'SESSION_TRACE_RESET' });
+      dispatch({ type: 'SESSION_PUSH', token, state: finalState });
+      applyState(finalState, { focus: false });
+      dispatch({ type: 'SESSION_ID_SET', id: null });
+      api('DELETE', `/api/sessions/${res.sessionId}`, undefined, 10000).catch(() => {});
+      recordActiveTestcaseOutcome(finalState, app.lastRun);
     });
   } catch (e) {
-    if (runToken !== app.runToken) return;
-    app.sessionId = null;
-    app.stopped = false;
-    app.status = 'error';
+    if (token !== app.runToken) return;
+    const sid = app.sessionId;
+    dispatch({ type: 'SESSION_ID_SET', id: null });
+    if (sid) api('DELETE', `/api/sessions/${sid}`, undefined, 10000).catch(() => {});
+    dispatch({ type: 'SESSION_FAIL', token, clearId: true, unlock: true });
     setMode('editing');
-    setSideHint(e.message);
-    els.boardTitle.textContent = 'Could not start';
-    setBoardBanner('error', 'The debug session did not start', e.message);
-    renderFailure(e, { during: 'start' });
+    const category = inferDiagnosticCategory(e, null);
+    dispatch({
+      type: 'TESTCASE_STATUS',
+      index,
+      patch: { status: 'error', actual: null, message: `${category}: ${e.message}`, exitCode: null },
+    });
+    renderTestcases();
+    renderFailure(e, { during: kind === 'debug' ? 'start' : 'run' });
     showToast(e.message, 'error', 9000);
   } finally {
-    app.busy = false;
+    if (token === app.runToken) dispatch({ type: 'SESSION_BUSY', busy: false });
     updateControls();
     save();
   }
 }
 
 async function doAction(kind, params = {}, label = 'Running…') {
-  if (!app.sessionId || app.busy) return;
-  app.busy = true;
-  const runToken = app.runToken;
+  if (!app.sessionId || app.busy || app.suggesting) return;
+  const token = app.runToken;
   const sessionId = app.sessionId;
+  dispatch({ type: 'SESSION_ACTION_BEGIN', token });
   setRunning(label);
   updateControls();
   const timeout = kind === 'resume' ? 60000 : 30000;
@@ -1453,62 +2300,387 @@ async function doAction(kind, params = {}, label = 'Running…') {
       action: kind,
       ...params,
     }, timeout));
-    if (runToken !== app.runToken || app.sessionId !== sessionId) return;
+    if (token !== app.runToken || app.sessionId !== sessionId) return;
     if (res.state) {
-      pushTrace(res.state);
+      const terminal = res.state.status === 'finished' || res.state.status === 'error';
+      dispatch({ type: 'SESSION_PUSH', token, state: res.state });
       applyState(res.state, { focus: false });
-      if (res.state.status === 'finished' || res.state.status === 'error') endSession();
+      if (terminal) {
+        dispatch({ type: 'SESSION_ID_SET', id: null });
+        api('DELETE', `/api/sessions/${sessionId}`, undefined, 10000).catch(() => {});
+        recordActiveTestcaseOutcome(res.state, app.lastRun);
+      }
     }
   } catch (e) {
-    if (runToken !== app.runToken || (app.sessionId && app.sessionId !== sessionId)) return;
-    app.status = 'error';
-    setSideHint(e.message);
-    showToast(e.message, 'error', 9000);
+    if (token !== app.runToken || app.sessionId !== sessionId) return;
+    dispatch({ type: 'SESSION_FAIL', token, clearId: false, unlock: false });
     renderFailure(e, { during: 'action' });
+    showToast(e.message, 'error', 9000);
   } finally {
-    app.busy = false;
+    if (token === app.runToken) dispatch({ type: 'SESSION_BUSY', busy: false });
     updateControls();
     save();
   }
 }
 
 async function stopSession() {
-  if (app.busy || !app.sessionId) return;
-  app.busy = true;
+  if (app.busy || app.suggesting || !app.sessionId) return;
+  const token = app.runToken;
+  dispatch({ type: 'SESSION_BUSY', busy: true });
   updateControls();
   setRunning('Stopping…');
   try {
     await serial(disposeSessionInternal);
-    app.stopped = true;
-    setStatus('stopped', 'Stopped');
-    els.runMeta.textContent = 'Session stopped';
-    renderBoardStatus(app.viewState, { history: app.historyMode });
+    if (token !== app.runToken) return;
+    dispatch({ type: 'SESSION_STOPPED', token });
+    // Refresh the status chip, board banner, run metadata and review controls
+    // from the single stored snapshot now that the live session is closed.
+    applyState(app.viewState, { history: app.historyMode });
     setSideHint('Session stopped. Use Previous and Next to review, or choose Edit Code.');
   } finally {
-    app.busy = false;
+    if (token === app.runToken) dispatch({ type: 'SESSION_BUSY', busy: false });
     updateControls();
     save();
   }
 }
 
 async function editCode() {
-  if (app.busy) return;
-  app.busy = true;
+  if (app.busy || app.suggesting) return;
+  dispatch({ type: 'SESSION_BUSY', busy: true });
   updateControls();
   setSideHint('Ending the debug session…');
   try {
     await serial(disposeSessionInternal);
-    app.stopped = false;
-    app.runToken += 1;
-    app.lastRun = null;
-    resetTrace();
+    dispatch({ type: 'SESSION_EDIT' });
     resetInspection();
+    clearTestcaseStatuses();
     setMode('editing');
     setStatus('idle', 'Idle');
     setSideHint('Debug session ended. Previous execution history was cleared — edit your code, then Run again.');
     showToast('Debug session ended. You can edit your code now.', 'info', 4200);
   } finally {
-    app.busy = false;
+    dispatch({ type: 'SESSION_BUSY', busy: false });
+    updateControls();
+    save();
+  }
+}
+
+/* --------------------------------------------------------------------------
+   local submission (all visible LeetCode test cases)
+   -------------------------------------------------------------------------- */
+const SUBMIT_SOURCE_LABELS = {
+  official: 'Public problem example',
+  generated: 'Suggested example',
+  custom: 'Custom test case',
+};
+
+async function executeIsolatedCase(ctx, token) {
+  const res = await api('POST', '/api/sessions', sessionRequestBody(ctx, { breakpoints: [] }), 70000);
+  if (token !== app.runToken) {
+    if (res?.sessionId) api('DELETE', `/api/sessions/${res.sessionId}`, undefined, 10000).catch(() => {});
+    return null;
+  }
+  const sid = res.sessionId;
+  let state = res.state;
+  try {
+    let guard = 0;
+    while (state && state.status === 'paused' && guard++ < 500) {
+      if (token !== app.runToken) return null;
+      const step = await api('POST', `/api/sessions/${sid}/action`, { action: 'resume' }, 60000);
+      state = step.state;
+    }
+    if (state && state.status === 'paused') {
+      const err = new Error('Execution exceeded the submission stepping safety limit.');
+      err.name = 'TimeoutError';
+      err.category = DIAG.TIMEOUT;
+      err.errorType = 'TimeoutError';
+      err.phase = 'execution';
+      throw err;
+    }
+    return { state, session: res };
+  } finally {
+    api('DELETE', `/api/sessions/${sid}`, undefined, 10000).catch(() => {});
+  }
+}
+
+function renderSubmitReport() {
+  const { summary, results } = getState().submit;
+  if (!summary) {
+    els.submitReportSection.hidden = true;
+    els.submitReportBody.innerHTML = '';
+    els.submitReportBadge.hidden = true;
+    els.submitReportMeta.textContent = '';
+    return;
+  }
+  els.submitReportSection.hidden = false;
+  els.submitReportBadge.hidden = false;
+  els.submitReportBadge.className = `result-badge ${summary.verdictKind || 'info'}`;
+  els.submitReportBadge.textContent = summary.verdict;
+  const counts = [
+    `${summary.passed}/${summary.total} matched`,
+    summary.failed ? `${summary.failed} wrong` : '',
+    summary.errors ? `${summary.errors} error` : '',
+    summary.missing ? `${summary.missing} missing expected` : '',
+    summary.skipped ? `${summary.skipped} not run` : '',
+  ].filter(Boolean);
+  els.submitReportMeta.textContent = `Local evaluation (not sent to LeetCode) · ${counts.join(' · ')}`;
+  els.submitReportBody.innerHTML = '';
+  results.forEach((r) => {
+    const row = el('div', `submit-row ${r.status}`);
+    row.tabIndex = 0;
+    row.setAttribute('role', 'button');
+    row.setAttribute('aria-label', `${r.name || `Case ${r.index + 1}`}: ${r.status}. Select this test case.`);
+    const jumpToCase = () => {
+      if (app.busy || !app.testcases[r.index]) return;
+      dispatch({ type: 'TESTCASE_SELECT', index: r.index, force: true });
+      renderTestcases();
+      loadActiveTestcase();
+      els.testcaseInput.focus();
+    };
+    row.addEventListener('click', jumpToCase);
+    row.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); jumpToCase(); }
+    });
+    const head = el('div', 'submit-row-head');
+    head.append(el('span', `case-src ${r.source || 'custom'}`));
+    head.append(el('span', 'submit-row-name', r.name || 'Case'));
+    head.append(el('span', 'submit-row-src', SUBMIT_SOURCE_LABELS[r.source] || 'Test case'));
+    row.appendChild(head);
+    const statusText = r.status === 'pass' ? 'Passed'
+      : r.status === 'fail' ? DIAG.WRONG
+        : r.status === 'error' ? (r.category || DIAG.RUNTIME)
+          : r.status === 'skipped' ? 'Not run'
+            : 'Missing expected output';
+    const statusNode = el('span', 'submit-row-status', statusText);
+    row.appendChild(statusNode);
+    const detail = el('div', 'submit-row-detail');
+    const bits = [];
+    if (r.expected !== undefined) bits.push(`Expected: ${r.expected || '(missing — not generated)'}`);
+    if (r.actual !== undefined && r.actual !== null) bits.push(`Actual: ${r.actual}`);
+    if (r.message) bits.push(r.message);
+    detail.textContent = bits.join('\n');
+    row.appendChild(detail);
+    els.submitReportBody.appendChild(row);
+  });
+}
+
+async function submitAll() {
+  if (app.busy || app.suggesting || app.executionMode !== LEETCODE) return;
+  if (!ensureRuntimeReady()) return;
+  updateActiveTestcaseFromEditor();
+  const cases = app.testcases.map((tc) => ({ ...tc }));
+  if (!cases.length) { showToast('Add a test case first.', 'info'); return; }
+
+  const stateAfterBegin = dispatch({
+    type: 'SESSION_BEGIN',
+    runKind: 'submit',
+    lock: false,
+    lastRun: null,
+  });
+  const token = stateAfterBegin.session.runToken;
+  setMode('editing');
+  resetInspection();
+  showTestcaseNotice('');
+  const total = cases.length;
+  setRunning(`Submitting 1 / ${total}…`);
+  els.boardTitle.textContent = 'Running visible test cases';
+  setBoardBanner('paused', 'Local submission in progress', `Evaluating ${total} visible test case${total === 1 ? '' : 's'} locally. Nothing is sent to LeetCode.`);
+  updateControls();
+
+  const results = [];
+  let lastState = null;
+  let lastError = null;
+  let stopEarly = false;
+  let stopReason = '';
+
+  try {
+    for (let i = 0; i < cases.length; i++) {
+      if (token !== app.runToken) return;
+      const tc = cases[i];
+      if (stopEarly) {
+        const skipped = {
+          index: i,
+          id: tc.id,
+          name: tc.name,
+          source: tc.source,
+          status: 'skipped',
+          expected: tc.expected || '',
+          actual: null,
+          message: stopReason,
+          category: null,
+        };
+        results.push(skipped);
+        dispatch({ type: 'SUBMIT_PROGRESS', token, result: skipped });
+        dispatch({
+          type: 'TESTCASE_STATUS',
+          index: i,
+          patch: { status: 'ran', actual: null, message: stopReason, exitCode: null },
+        });
+        continue;
+      }
+
+      dispatch({ type: 'TESTCASE_STATUS', index: i, patch: { status: 'running', actual: null, message: '', exitCode: null } });
+      renderTestcases();
+      setRunning(`Submitting ${i + 1} / ${total}…`);
+      setSideHint(`Submitting case ${i + 1} of ${total}: ${tc.name}…`);
+      const ctx = buildRunContext(tc);
+      dispatch({ type: 'LAST_RUN_SET', lastRun: ctx });
+
+      try {
+        const executed = await executeIsolatedCase(ctx, token);
+        if (!executed || token !== app.runToken) return;
+        const { state } = executed;
+        lastState = state;
+        const outcome = computeTestcaseOutcome(tc, state, ctx) || {
+          status: 'error',
+          actual: null,
+          message: 'No final execution state was returned.',
+          exitCode: null,
+        };
+        const diag = state.status === 'error' ? collectDiagnostics(state, state.error)[0] : null;
+        const result = {
+          index: i,
+          id: tc.id,
+          name: tc.name,
+          source: tc.source,
+          status: outcome.status,
+          expected: tc.expected || '',
+          actual: outcome.actual,
+          message: outcome.message,
+          exitCode: outcome.exitCode,
+          category: diag?.category || (outcome.status === 'error' ? DIAG.RUNTIME : null),
+        };
+        results.push(result);
+        dispatch({ type: 'SUBMIT_PROGRESS', token, result });
+        dispatch({
+          type: 'TESTCASE_STATUS',
+          index: i,
+          patch: {
+            status: outcome.status,
+            actual: outcome.actual,
+            message: outcome.message,
+            exitCode: outcome.exitCode,
+          },
+        });
+        renderTestcases();
+      } catch (e) {
+        if (token !== app.runToken) return;
+        const category = inferDiagnosticCategory(e, null);
+        const msg = e.message || 'Execution failed.';
+        const result = {
+          index: i,
+          id: tc.id,
+          name: tc.name,
+          source: tc.source,
+          status: 'error',
+          expected: tc.expected || '',
+          actual: null,
+          message: `${category}: ${msg}`,
+          category,
+        };
+        results.push(result);
+        lastError = e;
+        dispatch({ type: 'SUBMIT_PROGRESS', token, result });
+        dispatch({
+          type: 'TESTCASE_STATUS',
+          index: i,
+          patch: { status: 'error', actual: null, message: result.message, exitCode: null },
+        });
+        renderTestcases();
+        if (category === DIAG.SYNTAX || category === DIAG.COMPILE || category === DIAG.DEBUGGER) {
+          stopEarly = true;
+          stopReason = `Not run: case ${i + 1} stopped with ${category}.`;
+        }
+      }
+    }
+    if (token !== app.runToken) return;
+
+    let passed = 0; let failed = 0; let errors = 0; let missing = 0; let skipped = 0;
+    for (const r of results) {
+      if (r.status === 'pass') passed += 1;
+      else if (r.status === 'fail') failed += 1;
+      else if (r.status === 'error') errors += 1;
+      else if (r.status === 'skipped') skipped += 1;
+      else missing += 1;
+    }
+    const firstError = results.find((r) => r.status === 'error');
+    let verdict; let verdictKind; let summaryMessage;
+    if (errors > 0) {
+      verdict = firstError?.category || DIAG.RUNTIME;
+      verdictKind = verdict === DIAG.TIMEOUT ? 'timeout'
+        : verdict === DIAG.INVALID ? 'invalid'
+          : verdict === DIAG.SYNTAX || verdict === DIAG.COMPILE ? 'compile' : 'error';
+      summaryMessage = `${errors} case${errors === 1 ? '' : 's'} stopped with ${verdict}. ${passed} matched, ${failed} wrong, ${missing} missing expected${skipped ? `, ${skipped} not run` : ''}.`;
+    } else if (failed > 0) {
+      verdict = DIAG.WRONG;
+      verdictKind = 'wrong';
+      summaryMessage = `${failed} case${failed === 1 ? '' : 's'} differed from expected output. ${passed} matched${missing ? `, ${missing} missing expected` : ''}.`;
+    } else if (missing > 0) {
+      verdict = 'Incomplete';
+      verdictKind = 'warning';
+      summaryMessage = `${missing} visible case${missing === 1 ? '' : 's'} have no expected output. Provide expected outputs to evaluate a verdict; ${passed} case${passed === 1 ? '' : 's'} already matched.`;
+    } else if (passed === total && total > 0) {
+      verdict = 'Accepted';
+      verdictKind = 'accepted';
+      summaryMessage = `All ${total} visible test case${total === 1 ? '' : 's'} matched their expected outputs (local check only; hidden LeetCode tests were not run).`;
+    } else {
+      verdict = 'Incomplete';
+      verdictKind = 'warning';
+      summaryMessage = 'No comparison could be completed.';
+    }
+    const summary = { total, passed, failed, errors, missing, skipped, verdict, verdictKind, message: summaryMessage, firstErrorCategory: firstError?.category || null };
+    dispatch({ type: 'SUBMIT_END', token, state: lastState, summary });
+    renderSubmitReport();
+
+    if (lastState) {
+      applyState(lastState, { focus: false });
+      // applyState may have rendered the last case's own status; restore the
+      // submission summary and badge so the board reflects all visible cases.
+      els.statusChip.className = `status-chip ${verdictKind}`;
+      els.statusChip.textContent = verdict;
+      els.boardTitle.textContent = verdict === 'Accepted' ? 'Accepted'
+        : verdict === DIAG.WRONG ? DIAG.WRONG
+          : errors > 0 ? 'Submission failed'
+            : 'Submission incomplete';
+      setBoardBanner(
+        verdictKind === 'accepted' ? 'finished'
+          : verdictKind === 'wrong' || errors > 0 ? 'wrong'
+            : 'stopped',
+        `${passed} / ${total} matched expected output`,
+        summaryMessage,
+      );
+    } else if (lastError) {
+      renderFailure(lastError, { during: 'submit' });
+      els.statusChip.className = `status-chip ${verdictKind}`;
+      els.statusChip.textContent = verdict;
+      els.boardTitle.textContent = 'Submission failed';
+      setBoardBanner('error', `${errors} case${errors === 1 ? '' : 's'} stopped with ${verdict}`, summaryMessage);
+    }
+    renderSubmitReport();
+    setSideHint(summaryMessage);
+    if (verdict === 'Accepted') showToast(summaryMessage, 'success', 7000);
+    else showToast(summaryMessage, verdictKind === 'warning' ? 'warning' : 'error', 8000);
+  } catch (e) {
+    if (token !== app.runToken) return;
+    dispatch({
+      type: 'SUBMIT_END',
+      token,
+      state: null,
+      summary: {
+        total,
+        passed: 0, failed: 0, errors: 1, missing: 0, skipped: Math.max(0, total - 1),
+        verdict: inferDiagnosticCategory(e, null),
+        verdictKind: 'error',
+        message: e.message || 'Submission failed.',
+        firstErrorCategory: inferDiagnosticCategory(e, null),
+      },
+    });
+    renderFailure(e, { during: 'submit' });
+    renderSubmitReport();
+    showToast(e.message || 'Submission failed.', 'error', 9000);
+  } finally {
+    if (token === app.runToken) dispatch({ type: 'SESSION_BUSY', busy: false });
+    renderTestcases();
     updateControls();
     save();
   }
@@ -1519,6 +2691,10 @@ async function editCode() {
    -------------------------------------------------------------------------- */
 function runExpected() {
   return app.lastRun?.expected ?? app.expected ?? '';
+}
+
+function isStandardRun() {
+  return app.lastRun?.executionMode === STANDARD || (!app.lastRun && app.executionMode === STANDARD);
 }
 
 function resultValueOf(result) {
@@ -1532,11 +2708,32 @@ function normalizeCompareText(value) {
   return String(value).replace(/\s+/g, '');
 }
 
+/** The real displayed output for a finished state: stdin/stdout for Standard
+    Mode programs, the returned value for LeetCode method calls. */
+function actualOutputOf(state) {
+  if (!state || state.status !== 'finished') return '';
+  if (isStandardRun()) return String(state.stdout ?? '');
+  return fmtValue(resultValueOf(state.result));
+}
+
 /**
  * Compare a finished run with the expected value captured when it started.
- * This is a text comparison after whitespace normalization; it does not
- * re-order arrays or otherwise reinterpret the user's output.
+ * This is a text comparison after whitespace normalization; it never invents
+ * an expected output, re-orders arrays, or reinterprets the program's output.
  */
+function compareStateOutput(state, expected = runExpected()) {
+  if (!state || state.status !== 'finished') return null;
+  const expectedText = String(expected ?? '').trim();
+  if (!isStandardRun() && (!state.result || typeof state.result !== 'object')) return null;
+  const actualText = actualOutputOf(state);
+  if (!expectedText) return { ok: null, expected: '', actual: actualText };
+  return {
+    ok: normalizeCompareText(actualText) === normalizeCompareText(expectedText),
+    expected: expectedText,
+    actual: actualText,
+  };
+}
+
 function compareRunOutput(result, expected) {
   if (!result || typeof result !== 'object') return null;
   const expectedText = String(expected ?? '').trim();
@@ -1596,16 +2793,22 @@ function statusPresentation(state, { history = false } = {}) {
   if (app.stopped) return ['stopped', 'Stopped'];
   if (history && app.historyMode) return ['paused', 'History'];
   if (state.status === 'finished') {
-    const compare = compareRunOutput(state.result, runExpected());
+    const compare = compareStateOutput(state, runExpected());
     if (compare?.ok === true) return ['accepted', 'Accepted'];
-    if (compare?.ok === false) return ['wrong', 'Wrong Answer'];
+    if (compare?.ok === false) return ['wrong', DIAG.WRONG];
+    if (isStandardRun() && Number.isInteger(state.exitCode) && state.exitCode !== 0) {
+      return ['error', `Exited · code ${state.exitCode}`];
+    }
     return ['finished', 'Finished'];
   }
   if (state.status === 'error') {
-    if (errorCategory(state.error) === 'compile') return ['compile', 'Compilation Error'];
-    if (state.error?.phase === 'debugger') return ['error', 'Debugger Error'];
-    if (state.error?.phase && state.error.phase !== 'runtime') return ['error', 'Could Not Start'];
-    return ['error', 'Runtime Error'];
+    const diag = collectDiagnostics(state, state.error)[0];
+    const category = diag?.category || inferDiagnosticCategory(state.error, state);
+    const kind = category === DIAG.SYNTAX || category === DIAG.COMPILE ? 'compile'
+      : category === DIAG.TIMEOUT ? 'timeout'
+        : category === DIAG.INVALID ? 'invalid'
+          : 'error';
+    return [kind, category];
   }
   const reason = state.reason || 'paused';
   const label = reason === 'exception' ? 'Exception'
@@ -1650,11 +2853,8 @@ function stateLine(state) {
 
 function applyState(state, { focus = false, history = false } = {}) {
   if (!state) return;
-  app.viewState = state;
-  if (!history) {
-    app.lastState = state;
-    if (!app.stopped) app.status = state.status;
-  }
+  dispatch({ type: 'VIEW_STATE_SET', state });
+  if (!history) app.lastState = state;
 
   const [kind, label] = statusPresentation(state, { history });
   setStatusChip(kind, label);
@@ -1663,9 +2863,9 @@ function applyState(state, { focus = false, history = false } = {}) {
   setCurrentLine(stateLine(state), state.reason === 'exception' || state.status === 'error');
 
   renderScopes(state.scopes || []);
-  renderStdout(state.stdout || '');
+  renderStdout(state);
   renderResult(state, { history });
-  renderError(state.error, state, { history });
+  renderError(asErrorObject(state.error), state, { history });
   updateExpectedMatch(state);
   updateRunMeta(state);
   renderBoardStatus(state, { history });
@@ -1684,18 +2884,21 @@ function updateSideHintForState(s) {
     return;
   }
   if (s.status === 'paused') {
-    const reason = s.reason === 'entry' ? 'at method entry'
+    const reason = s.reason === 'entry' ? 'at entry'
       : s.reason === 'breakpoint' ? 'on a breakpoint'
         : s.reason === 'exception' ? 'on an exception'
           : 'after stepping';
-    setSideHint(`Paused ${reason}${s.line ? ` at line ${s.line}` : ''}.`);
+    setSideHint(`Paused ${reason}${s.line ? ` at line ${s.line}` : ''}.${isStandardRun() ? ' Stdin and stdout are separate.' : ''}`);
   } else if (s.status === 'finished') {
-    const compare = compareRunOutput(s.result, runExpected());
-    if (compare?.ok === true) setSideHint('Accepted: your output matches the expected value.');
-    else if (compare?.ok === false) setSideHint('Wrong Answer: your output differs from the expected value.');
-    else setSideHint(`Finished${s.elapsedMs != null ? ` in ${fmtMs(s.elapsedMs)}` : ''}.`);
+    const compare = compareStateOutput(s, runExpected());
+    if (compare?.ok === true) setSideHint('Accepted: output matches the expected output.');
+    else if (compare?.ok === false) setSideHint('Wrong Answer: output differs from the expected output.');
+    else if (isStandardRun() && Number.isInteger(s.exitCode) && s.exitCode !== 0) {
+      setSideHint(`Program exited with code ${s.exitCode}. Review stdout, stderr and the exit status.`);
+    } else setSideHint(`Finished${s.elapsedMs != null ? ` in ${fmtMs(s.elapsedMs)}` : ''}${isStandardRun() && s.exitCode != null ? ` · exit code ${s.exitCode}` : ''}.`);
   } else if (s.status === 'error') {
-    setSideHint(s.error?.message ? `Error: ${s.error.message}` : 'The program stopped with an error.');
+    const diag = collectDiagnostics(s, s.error)[0];
+    setSideHint(diag ? `${diag.category}${diag.line ? ` at line ${diag.line}` : ''}. Review the diagnostic below.` : 'The program stopped with an error.');
   }
 }
 
@@ -1703,13 +2906,14 @@ function updateRunMeta(s) {
   if (app.stopped) {
     els.runMeta.textContent = 'Session stopped';
   } else if (s.status === 'finished') {
-    const compare = compareRunOutput(s.result, runExpected());
+    const compare = compareStateOutput(s, runExpected());
     const outcome = compare?.ok === true ? 'accepted' : compare?.ok === false ? 'wrong answer' : 'finished';
     els.runMeta.textContent = `${outcome}${s.elapsedMs != null ? ` · ${fmtMs(s.elapsedMs)}` : ''}${s.exitCode != null ? ` · exit ${s.exitCode}` : ''}`;
   } else if (s.status === 'error') {
-    els.runMeta.textContent = `Stopped${s.elapsedMs != null ? ` · ${fmtMs(s.elapsedMs)}` : ''}`;
+    const diag = collectDiagnostics(s, s.error)[0];
+    els.runMeta.textContent = `stopped${diag?.category ? ` · ${diag.category}` : ''}${s.elapsedMs != null ? ` · ${fmtMs(s.elapsedMs)}` : ''}${s.exitCode != null ? ` · exit ${s.exitCode}` : ''}`;
   } else if (s.status === 'paused') {
-    els.runMeta.textContent = `Running${s.elapsedMs != null ? ` · ${fmtMs(s.elapsedMs)}` : ''}`;
+    els.runMeta.textContent = `paused${s.elapsedMs != null ? ` · ${fmtMs(s.elapsedMs)}` : ''}`;
   }
 }
 
@@ -1744,10 +2948,8 @@ function revealBoardSection(node) {
   });
 }
 
-function errorMetaText(line, phase) {
-  const bits = [];
-  if (Number.isInteger(line) && line > 0) bits.push(`line ${line}`);
-  const phaseLabel = {
+function phaseLabel(phase) {
+  return {
     compile: 'compile phase',
     runtime: 'runtime phase',
     load: 'load phase',
@@ -1755,9 +2957,255 @@ function errorMetaText(line, phase) {
     resolve: 'setup phase',
     start: 'startup',
     debugger: 'debugger',
-  }[String(phase || '').toLowerCase()];
-  if (phaseLabel) bits.push(phaseLabel);
-  return bits.join(' · ');
+    input: 'input validation',
+    execution: 'execution',
+    action: 'debug action',
+  }[String(phase || '').toLowerCase()] || '';
+}
+
+function asErrorObject(value) {
+  if (!value) return null;
+  if (typeof value === 'string') return { message: value };
+  return typeof value === 'object' ? value : null;
+}
+
+/** Choose one of TRACE's exact diagnostic categories from structured data,
+    using documented runtime evidence only. No location or category is invented. */
+function inferDiagnosticCategory(error, state, fallbackPhase) {
+  const e = asErrorObject(error) || {};
+  const sErr = asErrorObject(state?.error) || {};
+  const candidates = [
+    e.category, e.diagnostic?.category, e.payload?.category,
+    state?.category, state?.diagnostic?.category, sErr.category, sErr.diagnostic?.category,
+  ];
+  for (const cat of candidates) {
+    if (typeof cat === 'string' && DIAG_CATEGORY_SET.has(cat) && cat !== DIAG.WRONG) return cat;
+  }
+  const phase = String(fallbackPhase || e.phase || sErr.phase || '').toLowerCase();
+  const type = String(e.errorType || e.type || sErr.type || sErr.name || '');
+  const name = String(e.name || '');
+  const message = String(e.message || sErr.message || '');
+  if (name === 'TimeoutError' || /did not respond in time|timed out|execution deadline|safety limit/i.test(message)) {
+    return DIAG.TIMEOUT;
+  }
+  if (/^(?:SyntaxError|IndentationError|TabError)$/.test(type)
+    || (phase === 'compile' && /SyntaxError|IndentationError|TabError/.test(message))) {
+    return DIAG.SYNTAX;
+  }
+  if (phase === 'compile' || /Compilation failed|javac|compiler output/i.test(message)) {
+    return DIAG.COMPILE;
+  }
+  if (phase === 'input' || /^Testcase:|Invalid input|Unknown language|No conventional|entry point|design-problem testcases/i.test(message)) {
+    return DIAG.INVALID;
+  }
+  if (state?.status === 'paused' && state?.reason === 'exception') return DIAG.RUNTIME;
+  if (phase === 'runtime' || sErr.message) return DIAG.RUNTIME;
+  if (e.status >= 500 || phase === 'start' || phase === 'debugger' || phase === 'action') return DIAG.DEBUGGER;
+  if (e.status === 400) return DIAG.INVALID;
+  return DIAG.DEBUGGER;
+}
+
+function normalizeDiagnostic(raw, error = null, state = null) {
+  const d = raw && typeof raw === 'object' ? raw : {};
+  const err = asErrorObject(error) || {};
+  const sErr = asErrorObject(state?.error) || {};
+  const category = (typeof d.category === 'string' && DIAG_CATEGORY_SET.has(d.category) && d.category !== DIAG.WRONG)
+    ? d.category
+    : inferDiagnosticCategory({
+      ...err,
+      errorType: d.errorType || err.errorType,
+      message: d.message || err.message,
+      phase: d.phase || err.phase,
+    }, state, d.phase || err.phase);
+  const pickInt = (...vals) => {
+    for (const v of vals) if (Number.isInteger(v)) return v;
+    return null;
+  };
+  const lineRaw = pickInt(d.line, err.line, sErr.line);
+  const colRaw = pickInt(d.column, err.column, sErr.column);
+  const endLineRaw = pickInt(d.endLine, err.endLine, sErr.endLine);
+  const endColRaw = pickInt(d.endColumn, err.endColumn, sErr.endColumn);
+  const originRaw = d.origin || err.origin || sErr.origin || null;
+  const origin = originRaw === 'generated' || originRaw === 'unknown' || originRaw === 'user' ? originRaw : null;
+  return {
+    category,
+    errorType: d.errorType || d.type || err.errorType || err.type || sErr.type || sErr.errorType || sErr.name || null,
+    message: String(d.message || err.message || sErr.message || ''),
+    file: d.file || err.file || sErr.file || null,
+    line: lineRaw != null && lineRaw > 0 ? lineRaw : null,
+    column: colRaw != null && colRaw >= 0 ? colRaw : null,
+    endLine: endLineRaw != null && endLineRaw > 0 ? endLineRaw : null,
+    endColumn: endColRaw != null && endColRaw >= 0 ? endColRaw : null,
+    origin,
+    sourceExcerpt: d.sourceExcerpt ?? err.sourceExcerpt ?? sErr.sourceExcerpt ?? null,
+    code: d.code ?? err.code ?? sErr.code ?? null,
+    details: d.details ?? err.details ?? sErr.details ?? null,
+    stackTrace: d.stackTrace ?? err.stackTrace ?? sErr.stackTrace ?? sErr.traceback ?? err.traceback ?? null,
+    phase: d.phase || err.phase || sErr.phase || null,
+  };
+}
+
+/** Return every structured diagnostic for a state or thrown request error. */
+function collectDiagnostics(state, error = null) {
+  const e = asErrorObject(error);
+  const sErr = asErrorObject(state?.error);
+  const arrays = [
+    state?.diagnostics,
+    e?.diagnostics,
+    sErr?.diagnostics,
+    e?.payload?.diagnostics,
+  ];
+  for (const arr of arrays) {
+    if (Array.isArray(arr) && arr.length) {
+      return arr.filter((d) => d && typeof d === 'object').map((d) => normalizeDiagnostic(d, e, state));
+    }
+  }
+  const singles = [
+    state?.diagnostic,
+    sErr?.diagnostic,
+    e?.diagnostic,
+    e?.payload?.diagnostic,
+  ];
+  for (const single of singles) {
+    if (single && typeof single === 'object') return [normalizeDiagnostic(single, e, state)];
+  }
+  const hasError = !!e?.message || !!e?.name || !!e?.category || !!sErr?.message || !!sErr?.type || !!sErr?.name
+    || state?.status === 'error' || (state?.status === 'paused' && state?.reason === 'exception');
+  if (hasError) {
+    const fallbackError = e || sErr;
+    if (fallbackError && (fallbackError.message || fallbackError.type || fallbackError.name || fallbackError.category)) {
+      return [normalizeDiagnostic({}, fallbackError, state)];
+    }
+  }
+  return [];
+}
+
+function diagnosticToneFor(category) {
+  if (category === DIAG.TIMEOUT) return { kind: 'timeout', tone: 'warning' };
+  if (category === DIAG.INVALID) return { kind: 'invalid', tone: 'warning' };
+  if (category === DIAG.SYNTAX || category === DIAG.COMPILE) return { kind: 'compile', tone: 'error' };
+  if (category === DIAG.RUNTIME) return { kind: 'error', tone: 'error' };
+  return { kind: 'error', tone: 'error' };
+}
+
+function explainForCategory(category, diag, ctx) {
+  const pausedOnException = ctx?.state?.status === 'paused' && ctx?.state?.reason === 'exception';
+  if (pausedOnException && category === DIAG.RUNTIME) {
+    return 'The program is paused on an exception. Continue stepping to see whether your code handles it.';
+  }
+  switch (category) {
+    case DIAG.SYNTAX:
+      return 'The source could not be parsed, so no program ran. The original parser message is preserved below.';
+    case DIAG.COMPILE:
+      return 'The compiler rejected the code before it could execute. The original compiler message is preserved below.';
+    case DIAG.RUNTIME:
+      return explainException(
+        { type: diag.errorType || ctx?.error?.type || '', message: diag.message },
+        'The program raised an exception at runtime. Review the original message, source location and stack trace when available.',
+      );
+    case DIAG.INVALID:
+      return 'TRACE could not use the current input or start the requested entry point, so no executable program was started. The original message is preserved below.';
+    case DIAG.TIMEOUT:
+      return 'The program did not respond within the debugger execution deadline. It may be stuck in an infinite loop, a very long computation, or a blocking operation.';
+    case DIAG.DEBUGGER:
+      return 'The local debugger reported an internal failure while starting or handling this action. This is not a verdict on your algorithm.';
+    default:
+      return 'The execution stopped with a diagnostic. The original message is preserved below.';
+  }
+}
+
+function hintForCategory(category, diag, ctx) {
+  if (category === DIAG.SYNTAX || category === DIAG.COMPILE) {
+    return diag.line
+      ? 'Fix the reported source location, then run again.'
+      : 'This engine response did not include a source location. Check the original message and the file before running again.';
+  }
+  if (category === DIAG.INVALID) {
+    return 'Check the test case input format and the program or method entry point, then run again.';
+  }
+  if (category === DIAG.TIMEOUT) {
+    return 'Check loop conditions and blocking calls. Stop the active session if one is still open.';
+  }
+  if (category === DIAG.DEBUGGER) {
+    return 'The code was not judged wrong by this message. Review the technical details, then restart the action.';
+  }
+  if (ctx?.state?.status === 'paused' && ctx?.state?.reason === 'exception') {
+    return 'Use Next or the Right arrow to step and see whether the exception is caught.';
+  }
+  return '';
+}
+
+function locationText(diag) {
+  if (!diag || (!diag.file && !diag.line && diag.column == null)) return '';
+  let text = '';
+  if (diag.file) {
+    text = diag.file;
+    if (diag.line != null) text += `:${diag.line}`;
+    if (diag.line != null && diag.column != null) text += `:${diag.column}`;
+  } else {
+    if (diag.line != null) text = `line ${diag.line}`;
+    if (diag.column != null) text += `${text ? ', ' : ''}column ${diag.column}`;
+  }
+  return text;
+}
+
+let activeErrorContext = null;
+
+function buildDiagnosticInfo(diag, ctx, index, count) {
+  const category = diag.category || inferDiagnosticCategory(ctx?.error, ctx?.state);
+  const { kind, tone } = diagnosticToneFor(category);
+  const metaBits = [];
+  if (ctx?.history && app.historyMode) metaBits.push('recorded snapshot');
+  if (ctx?.during === 'start') metaBits.push('startup');
+  else if (ctx?.during === 'run') metaBits.push('run');
+  else if (ctx?.during === 'action') metaBits.push('debug action');
+  else if (ctx?.during === 'submit') metaBits.push('local submission');
+  if (diag.phase) {
+    const phase = phaseLabel(diag.phase);
+    if (phase) metaBits.push(phase);
+  }
+  if (ctx?.state?.status === 'paused' && ctx?.state?.reason === 'exception') metaBits.push('paused on exception');
+  if (ctx?.metaText) metaBits.push(ctx.metaText);
+
+  const loc = locationText(diag);
+  const originText = diag.origin === 'generated'
+    ? 'Generated wrapper location — not user code'
+    : diag.origin === 'unknown'
+      ? 'Source location origin unknown'
+      : '';
+  const linePrefix = diag.line != null
+    ? `line ${diag.line}${diag.column != null ? `, column ${diag.column}` : ''}`
+    : '';
+  const sourceText = diag.sourceExcerpt
+    ? `${linePrefix ? `${linePrefix}\n` : ''}${diag.sourceExcerpt}`
+    : '';
+  const detailBits = [];
+  if (diag.code) detailBits.push(`Code: ${diag.code}`);
+  if (diag.details) detailBits.push(String(diag.details));
+  const detailText = detailBits.join('\n');
+  const stackText = diag.stackTrace ? String(diag.stackTrace) : '';
+
+  return {
+    label: category,
+    kind,
+    tone,
+    explain: explainForCategory(category, diag, ctx),
+    hint: hintForCategory(category, diag, ctx),
+    message: diag.message || 'No message was provided by the runtime.',
+    meta: metaBits.join(' · '),
+    context: ctx?.contextText || '',
+    diag,
+    locationText: loc || 'Location not reported by the runtime',
+    locationMissing: !loc,
+    originText,
+    sourceText,
+    errorTypeText: `Type: ${diag.errorType || 'not reported'}`,
+    details: detailText,
+    detailsLabel: category === DIAG.COMPILE ? 'Compiler output' : 'Technical details',
+    stackTrace: stackText,
+    diagIndex: index,
+    diagCount: count,
+  };
 }
 
 function renderErrorPanel(info) {
@@ -1767,6 +3215,7 @@ function renderErrorPanel(info) {
     els.errorBadge.hidden = true;
     els.errorBadge.textContent = '';
     els.errorExplain.textContent = '';
+    els.errorExplain.hidden = true;
     els.errorContext.hidden = true;
     els.errorContext.textContent = '';
     els.errorHint.hidden = true;
@@ -1775,18 +3224,48 @@ function renderErrorPanel(info) {
     els.errorMeta.textContent = '';
     els.errorDetails.hidden = true;
     els.errorDetails.open = false;
+    els.errorDetailsSummary.textContent = 'Technical details';
     els.errorTrace.textContent = '';
+    els.errorStackDetails.hidden = true;
+    els.errorStackDetails.open = false;
+    els.errorStack.textContent = '';
+    els.diagSummary.hidden = true;
+    els.diagNav.hidden = true;
+    els.diagSource.hidden = true;
+    els.diagType.textContent = '';
+    els.diagLocation.textContent = '';
+    els.diagLocation.className = 'diag-chip location missing';
+    els.diagOrigin.hidden = true;
+    els.diagOrigin.textContent = '';
+    els.diagCount.textContent = '';
+    els.diagSource.textContent = '';
     return;
   }
 
   els.errorBlock.hidden = false;
   els.errorBlock.dataset.tone = info.tone || 'error';
   els.errorBadge.hidden = false;
-  els.errorBadge.className = `result-badge ${info.tone || 'error'}`;
+  els.errorBadge.className = `result-badge ${info.kind || info.tone || 'error'}`;
   els.errorBadge.textContent = info.label || 'Error';
   els.errorExplain.textContent = info.explain || '';
   els.errorExplain.hidden = !info.explain;
   els.errorMeta.textContent = info.meta || '';
+
+  els.diagSummary.hidden = false;
+  els.diagType.textContent = info.errorTypeText;
+  els.diagType.title = 'Exception or error type reported by the engine (or not reported)';
+  els.diagLocation.textContent = info.locationText;
+  els.diagLocation.className = `diag-chip location${info.locationMissing ? ' missing' : ''}`;
+  els.diagOrigin.hidden = !info.originText;
+  els.diagOrigin.textContent = info.originText || '';
+  els.diagNav.hidden = !(info.diagCount > 1);
+  if (info.diagCount > 1) {
+    els.diagCount.textContent = `${info.diagIndex + 1} of ${info.diagCount}`;
+    els.diagPrev.disabled = info.diagIndex <= 0;
+    els.diagNext.disabled = info.diagIndex >= info.diagCount - 1;
+  }
+  els.diagSource.hidden = !info.sourceText;
+  els.diagSource.textContent = info.sourceText || '';
 
   els.errorContext.hidden = !info.context;
   els.errorContext.textContent = info.context || '';
@@ -1810,116 +3289,146 @@ function renderErrorPanel(info) {
     els.errorTrace.textContent = '';
   }
 
+  const stack = String(info.stackTrace || '').trim();
+  if (stack) {
+    els.errorStackDetails.hidden = false;
+    els.errorStackDetails.open = false;
+    els.errorStack.textContent = stack;
+  } else {
+    els.errorStackDetails.hidden = true;
+    els.errorStackDetails.open = false;
+    els.errorStack.textContent = '';
+  }
+
   if (!app.historyMode) revealBoardSection(els.errorBlock);
+}
+
+function renderFromDiagnostics() {
+  const items = app.activeDiagnostics;
+  const diag = currentDiagnostic();
+  if (!diag || !activeErrorContext) {
+    renderErrorPanel(null);
+    return null;
+  }
+  const info = buildDiagnosticInfo(diag, activeErrorContext, app.diagIndex, items.length);
+  renderErrorPanel(info);
+  return diag;
+}
+
+function selectDiagnostic(index) {
+  const count = app.activeDiagnostics.length;
+  if (count <= 1) return;
+  const next = Math.max(0, Math.min(index, count - 1));
+  if (next === app.diagIndex) return;
+  dispatch({ type: 'DIAGNOSTIC_SELECT', index: next });
+  renderGutter();
+  applyDiagnosticHighlight();
+  const diag = renderFromDiagnostics();
+  if (diag && diag.line) {
+    revealLine(diag.line);
+    syncScroll({ immediate: true });
+  }
 }
 
 function currentTestcaseContext() {
   const run = app.lastRun;
   const tc = getActiveTestcase();
   const name = run?.testcaseName || tc?.name;
-  const input = run?.input ?? tc?.input ?? els.testcaseInput.value;
+  const mode = run?.executionMode || app.executionMode;
+  let input = '';
+  if (mode === STANDARD) {
+    const stdin = run?.stdin ?? tc?.stdin ?? '';
+    const args = run?.cliArgs ?? tc?.args ?? [];
+    const bits = [];
+    if (stdin) bits.push(`stdin: ${stdin}`);
+    if (args.length) bits.push(`CLI args: ${args.join(' ')}`);
+    input = bits.join('\n');
+  } else {
+    input = run?.input ?? tc?.input ?? els.testcaseInput.value;
+  }
   return { name, input };
 }
 
 function renderFailure(error, { during = 'start' } = {}) {
-  const message = error?.message || 'The operation could not be completed.';
-  const isTimeout = error?.name === 'TimeoutError' || /did not respond in time|timed out/i.test(message);
-
-  if (error?.status === 400 || /^Testcase:|Missing testcase|Design-problem testcases/i.test(message)) {
-    const { name, input } = currentTestcaseContext();
-    setStatusChip('invalid', 'Invalid Input');
-    setResultEmpty('No program was started.', 'Invalid test case');
-    renderErrorPanel({
-      label: 'Invalid Input',
-      tone: 'warning',
-      explain: 'TRACE could not use the current test case, so no program was started. The original parser message is preserved below.',
-      context: [name ? `Test case: ${name}` : '', input ? `Input: ${input}` : ''].filter(Boolean).join('\n'),
-      hint: 'Check the argument list: names, brackets, and commas. For example: nums = [2,7,11,15], target = 9.',
-      message,
-      meta: 'no session started',
-    });
-    setSideHint('Invalid test case. Fix the arguments and run again.');
-    return;
+  const errObj = asErrorObject(error) || { message: 'The operation could not be completed.' };
+  const ctx = {
+    source: 'failure',
+    error: errObj,
+    state: null,
+    during,
+    history: false,
+    metaText: during === 'start' ? 'no session started'
+      : during === 'action' ? 'action failed'
+        : during === 'submit' ? 'local submission' : '',
+  };
+  const diags = collectDiagnostics(null, errObj);
+  dispatch({ type: 'DIAGNOSTICS_SET', items: diags, activeIndex: 0 });
+  const { name, input } = currentTestcaseContext();
+  if (diags[0]?.category === DIAG.INVALID) {
+    ctx.contextText = [name ? `Test case: ${name}` : '', input ? `Input: ${input}` : ''].filter(Boolean).join('\n');
   }
+  activeErrorContext = diags.length ? ctx : null;
+  renderGutter();
+  applyDiagnosticHighlight();
 
-  if (/^SyntaxError|IndentationError|TabError|Compilation failed|compiler|javac|';' expected|cannot find symbol|illegal start|incompatible types/i.test(message)) {
-    setStatusChip('compile', 'Compilation Error');
-    setResultEmpty('No return value. The code did not compile.', 'Compilation failed');
-    renderErrorPanel({
-      label: 'Compilation Error',
-      tone: 'error',
-      explain: 'Your code was rejected before it could run. The compiler message below is preserved exactly.',
-      hint: /line\s+\d+/i.test(message) ? '' : 'This engine did not include a source line in its compile response.',
-      message,
-      meta: 'no session started',
-      detailsLabel: 'Compiler output',
-    });
-    setSideHint('Compilation failed. Fix the reported error and run again.');
-    return;
-  }
+  const primary = diags[0];
+  const category = primary?.category || inferDiagnosticCategory(errObj, null);
+  const { kind } = diagnosticToneFor(category);
+  setStatusChip(kind, category);
+  const emptyMessage = during === 'submit'
+    ? 'No final snapshot. The local submission did not finish.'
+    : during === 'start'
+      ? 'No program ran. The session did not start.'
+      : during === 'action'
+        ? 'No return value was captured for this action.'
+        : 'No final snapshot. The run did not finish.';
+  const meta = during === 'start' ? 'No session started'
+    : during === 'action' ? 'Action failed'
+      : during === 'submit' ? 'Local submission' : 'Run failed';
+  setResultEmpty(emptyMessage, meta);
 
-  if (during === 'start' && isTimeout) {
-    setStatusChip('error', 'Could Not Start');
-    setResultEmpty('No return value. The session did not start.', 'Startup did not complete');
-    renderErrorPanel({
-      label: 'Could Not Start',
-      tone: 'error',
-      explain: 'The debugger did not reach the selected method within the startup window. The file may contain a syntax error, or the entry point may not execute. TRACE cannot distinguish those causes from the message this engine returned.',
-      hint: 'Fix any syntax errors, then confirm the selected entry method has a block body and is reachable.',
-      message,
-      meta: 'startup incomplete',
-      detailsLabel: 'Startup details',
-    });
-    setSideHint('The debug session did not start. Check the file and entry method.');
-    return;
-  }
-
-  if (during === 'action' && isTimeout) {
-    setStatusChip('timeout', 'Time Limit Exceeded');
-    setResultEmpty('No return value was captured.', 'Execution timed out');
-    els.boardTitle.textContent = 'Execution timed out';
-    setBoardBanner('timeout', 'Time Limit Exceeded', 'The last recorded snapshot remains below. Stop the session or review it, then edit and run again.');
-    els.runMeta.textContent = 'Execution timed out';
-    const lastLine = app.viewState ? stateLine(app.viewState) : null;
-    els.positionChip.textContent = lastLine ? `line ${lastLine}` : 'timeout';
-    renderErrorPanel({
-      label: 'Time Limit Exceeded',
-      tone: 'timeout',
-      explain: 'The program did not respond within the debugger\u2019s execution deadline. It may be stuck in an infinite loop, a very long computation, or a blocking operation.',
-      hint: 'Check loop conditions and recursive calls. Stop the session when you are ready to review or edit.',
-      message,
-      meta: 'execution deadline',
-      detailsLabel: 'Timeout details',
-    });
-    setSideHint('Execution timed out. Check loops and blocking calls.');
-    return;
-  }
-
-  const label = during === 'start' ? 'Could Not Start' : 'Debugger Error';
-  setStatusChip('error', label);
-  setResultEmpty('No return value was captured.', during === 'start' ? 'Session did not start' : 'Execution interrupted');
   if (during === 'action') {
-    els.boardTitle.textContent = 'Debugger error';
-    setBoardBanner('error', 'The debugger reported an error', 'The last recorded snapshot, if any, remains below for review.');
+    els.boardTitle.textContent = 'Execution interrupted';
+    setBoardBanner('error', 'The debugger reported a failure', 'The previous snapshot, if any, remains available for review.');
     els.runMeta.textContent = 'Action failed';
+  } else if (during === 'submit') {
+    els.boardTitle.textContent = 'Submission failed';
+    setBoardBanner('error', category, primary?.message || errObj.message || 'See the diagnostic below.');
+    els.runMeta.textContent = 'Local submission failed';
+  } else {
+    els.boardTitle.textContent = during === 'start' ? 'Could not start' : 'Execution failed';
+    setBoardBanner('error', category, primary?.message || errObj.message || 'See the diagnostic below.');
+    els.runMeta.textContent = during === 'start' ? 'Session did not start' : 'Run failed';
   }
-  renderErrorPanel({
-    label,
-    tone: 'error',
-    explain: during === 'start'
-      ? 'The local debugger could not start this session. The original message is preserved below.'
-      : 'The debugger reported a failure while handling this action. The previous snapshot, if any, remains available for review.',
-    message,
-    meta: during === 'start' ? 'no session started' : 'action failed',
-    detailsLabel: 'Technical details',
-  });
-  setSideHint(during === 'start' ? 'The debug session did not start.' : 'The debugger reported an error.');
+  renderFromDiagnostics();
+  const hint = {
+    start: 'The debug session did not start. Review the diagnostic, then try again.',
+    action: 'The debugger action failed. Stop the active session or edit code.',
+    run: 'The run failed. Review the diagnostic, fix the code or input, then run again.',
+    submit: 'The local submission failed. Review the diagnostic and visible test cases.',
+  }[during] || 'Review the diagnostic.';
+  setSideHint(hint);
 }
 
 /* --------------------------------------------------------------------------
    variables
    -------------------------------------------------------------------------- */
+let renderedVariableValues = null;
+
+function variableSnapshot(scopes) {
+  const values = new Map();
+  for (const scope of scopes || []) {
+    for (const variable of scope.variables || []) {
+      const key = `${scope.name || 'Scope'}\u0000${variable.name ?? ''}`;
+      values.set(key, `${variable.kind || ''}\u0000${variable.value ?? ''}\u0000${variable.ref ?? ''}`);
+    }
+  }
+  return values;
+}
+
 function renderScopes(scopes) {
+  const previousValues = renderedVariableValues;
+  const currentValues = variableSnapshot(scopes);
   els.scopes.innerHTML = '';
   const total = scopes.reduce((n, s) => n + (s.variables?.length || 0), 0);
   els.variablesEmpty.hidden = total > 0;
@@ -1927,7 +3436,10 @@ function renderScopes(scopes) {
   els.scopeSummary.textContent = total
     ? `${total} value${total === 1 ? '' : 's'} · ${scopeCount} scope${scopeCount === 1 ? '' : 's'}`
     : 'No values recorded';
-  if (!total) return;
+  if (!total) {
+    renderedVariableValues = currentValues;
+    return;
+  }
 
   for (const scope of scopes) {
     if (!scope.variables || !scope.variables.length) continue;
@@ -1937,23 +3449,36 @@ function renderScopes(scopes) {
     head.appendChild(el('span', 'scope-count', `${scope.variables.length}`));
     box.appendChild(head);
     const body = el('div', 'scope-body');
-    for (const v of scope.variables) body.appendChild(makeVarNode(v, 0));
+    for (const v of scope.variables) {
+      const key = `${scope.name || 'Scope'}\u0000${v.name ?? ''}`;
+      const oldValue = previousValues?.get(key);
+      const change = oldValue == null ? (previousValues ? 'new' : '')
+        : oldValue !== currentValues.get(key) ? 'changed' : '';
+      body.appendChild(makeVarNode(v, 0, { change }));
+    }
     box.appendChild(body);
     els.scopes.appendChild(box);
   }
+  renderedVariableValues = currentValues;
 }
 
-function makeVarNode(v, depth) {
-  const wrap = el('div', 'var-node');
+function makeVarNode(v, depth, presentation = {}) {
+  const wrap = el('div', `var-node${presentation.change ? ` is-${presentation.change}` : ''}${presentation.collectionCell ? ' collection-cell' : ''}`);
   const hasChildren = !!(v.expandable || v.ref || (v.children && v.children.length));
   const row = el('div', 'var-row' + (hasChildren ? ' expandable' : ''));
-  if (depth) row.style.paddingLeft = `${5 + depth * 13}px`;
+  if (depth && !presentation.collectionCell) row.style.paddingLeft = `${5 + depth * 13}px`;
 
   row.appendChild(el('span', 'chev', hasChildren ? '▶' : ''));
   row.appendChild(el('span', 'var-name', v.name ?? ''));
+  row.appendChild(el('span', 'var-link', '→'));
   const valueNode = el('span', `var-value kind-${v.kind || 'object'}`, v.value ?? '');
   valueNode.title = `${v.name ?? ''} = ${v.value ?? ''}`;
   row.appendChild(valueNode);
+  if (v.ref) {
+    const reference = el('span', 'var-reference', 'ref');
+    reference.title = 'Expandable object reference';
+    row.appendChild(reference);
+  }
 
   wrap.appendChild(row);
   if (!hasChildren) return wrap;
@@ -2010,7 +3535,9 @@ function makeVarNode(v, depth) {
       host.appendChild(el('div', 'var-loading', '(empty)'));
       return;
     }
-    for (const child of children) host.appendChild(makeVarNode(child, depth + 1));
+    const indexed = v.kind === 'collection' && children.every((child) => /^\[?\d+\]?$/.test(String(child.name ?? '')));
+    if (indexed) host.classList.add('collection-grid');
+    for (const child of children) host.appendChild(makeVarNode(child, depth + 1, { collectionCell: indexed }));
   });
 
   return wrap;
@@ -2019,35 +3546,54 @@ function makeVarNode(v, depth) {
 /* --------------------------------------------------------------------------
    output
    -------------------------------------------------------------------------- */
-function renderStdout(text) {
-  const has = !!(text && text.trim());
-  els.stdout.textContent = has ? text : 'No output yet.';
+function renderStdout(state) {
+  const text = state?.stdout || '';
+  const has = text.length > 0;
+  els.stdout.textContent = has ? text : 'No stdout output yet.';
   els.stdout.classList.toggle('placeholder', !has);
+  const stderr = String(state?.stderr || '');
+  els.stderrSection.hidden = !stderr.length;
+  if (stderr.length) {
+    els.stderr.textContent = stderr;
+    els.stderrMeta.textContent = `${stderr.length} char${stderr.length === 1 ? '' : 's'}`;
+  } else {
+    els.stderr.textContent = '';
+    els.stderrMeta.textContent = '';
+  }
+  const bits = [];
+  if (has) bits.push(`${text.length} char${text.length === 1 ? '' : 's'}`);
+  if (state && state.status === 'finished' && state.exitCode != null) bits.push(`exit code ${state.exitCode}`);
+  els.stdoutMeta.textContent = bits.join(' · ');
 }
 
 function renderResult(state, { history = false } = {}) {
-  const result = state?.result;
+  const standard = isStandardRun();
   const snapshotNote = history && app.historyMode ? 'recorded snapshot' : '';
+  const result = state?.result;
+  const finishedStandard = standard && state?.status === 'finished';
 
-  if (!result || typeof result !== 'object') {
+  if (!state || (!finishedStandard && (!result || typeof result !== 'object'))) {
     let message = 'Shown when execution finishes.';
     if (history && app.historyMode) message = 'No return value in this snapshot.';
     else if (state?.status === 'error') message = 'No return value. Execution stopped with an error.';
     else if (state?.status === 'paused') message = 'No return value yet in this snapshot.';
+    else if (state?.status === 'finished' && standard) message = 'Program finished without stdout.';
     setResultEmpty(message, snapshotNote);
     return;
   }
 
-  const actual = fmtValue(resultValueOf(result));
-  const compare = state?.status === 'finished' ? compareRunOutput(result, runExpected()) : null;
+  const actual = standard ? String(state.stdout ?? '') : fmtValue(resultValueOf(result));
+  const compare = state?.status === 'finished' ? compareStateOutput(state, runExpected()) : null;
   const metaPrefix = snapshotNote ? `${snapshotNote} · ` : '';
+  const label = standard ? 'stdout' : 'return value';
+  const exitSuffix = standard && state?.exitCode != null ? ` · exit code ${state.exitCode}` : '';
 
   if (compare?.ok === false) {
     const { name, input } = currentTestcaseContext();
     els.resultSection.dataset.tone = 'wrong';
     els.resultValue.hidden = true;
-    els.resultMeta.textContent = `${metaPrefix}return value`;
-    setResultBadge('Wrong Answer', 'wrong');
+    els.resultMeta.textContent = `${metaPrefix}${label} · compare${exitSuffix}`;
+    setResultBadge(DIAG.WRONG, 'wrong');
     els.resultCompare.hidden = false;
     els.expectedOutput.textContent = compare.expected;
     els.actualOutput.textContent = compare.actual;
@@ -2059,17 +3605,22 @@ function renderResult(state, { history = false } = {}) {
   }
 
   els.resultValue.hidden = false;
-  els.resultValue.textContent = actual;
-  els.resultValue.className = 'result-value';
+  els.resultValue.textContent = standard && actual === '' ? '(no stdout output)' : actual;
+  els.resultValue.className = standard && actual === '' ? 'result-value empty' : 'result-value';
   els.resultCompare.hidden = true;
-  els.resultMeta.textContent = `${metaPrefix}return value`;
+  els.resultMeta.textContent = `${metaPrefix}${label}${exitSuffix}`;
 
   if (compare?.ok === true) {
     els.resultSection.dataset.tone = 'accepted';
     setResultBadge('Accepted', 'accepted');
   } else if (state?.status === 'finished') {
-    els.resultSection.dataset.tone = 'finished';
-    setResultBadge('Finished', 'finished');
+    if (standard && Number.isInteger(state.exitCode) && state.exitCode !== 0) {
+      els.resultSection.dataset.tone = 'error';
+      setResultBadge(`Exit code ${state.exitCode}`, 'error');
+    } else {
+      els.resultSection.dataset.tone = 'finished';
+      setResultBadge('Finished', 'finished');
+    }
   } else {
     els.resultSection.dataset.tone = 'idle';
     setResultBadge('', '');
@@ -2079,73 +3630,31 @@ function renderResult(state, { history = false } = {}) {
 }
 
 function renderError(error, state, { history = false } = {}) {
-  if (!error) {
+  const ctx = {
+    source: 'state',
+    error: asErrorObject(error),
+    state,
+    history,
+    during: null,
+  };
+  const diags = collectDiagnostics(state, asErrorObject(error));
+  dispatch({ type: 'DIAGNOSTICS_SET', items: diags, activeIndex: 0 });
+  activeErrorContext = diags.length ? ctx : null;
+  renderGutter();
+  applyDiagnosticHighlight();
+  if (!diags.length) {
     renderErrorPanel(null);
     return;
   }
-
-  const category = errorCategory(error);
-  const line = state ? stateLine(state) : null;
-  const metaBits = [];
-  if (history && app.historyMode) metaBits.push('recorded snapshot');
-  const location = errorMetaText(line, error.phase);
-  if (location) metaBits.push(location);
-
-  let info;
-  if (category === 'compile') {
-    info = {
-      label: 'Compilation Error',
-      tone: 'error',
-      explain: 'Your code was rejected before it could run. The compiler message below is preserved exactly.',
-      hint: line ? '' : 'The engine response did not include a source line for this compilation error.',
-      message: error.message || 'Compilation failed.',
-      details: error.traceback,
-      detailsLabel: 'Compiler output',
-    };
-  } else if (category === 'startup') {
-    info = {
-      label: error.phase === 'load' ? 'Load Error' : 'Could Not Start',
-      tone: 'error',
-      explain: error.phase === 'load'
-        ? 'The code raised an exception while loading, before the selected method could run.'
-        : 'The selected method could not be prepared, so the session did not start. The original message is preserved below.',
-      message: error.message || 'The session could not start.',
-      details: error.traceback,
-      detailsLabel: 'Technical details',
-    };
-  } else if (category === 'debugger') {
-    info = {
-      label: 'Debugger Error',
-      tone: 'error',
-      explain: 'The debugger itself reported a failure. This is not a verdict on your algorithm.',
-      message: error.message || 'The debugger reported an error.',
-      details: error.traceback,
-      detailsLabel: 'Debugger details',
-    };
-  } else {
-    const pausedOnException = state?.status === 'paused' && state?.reason === 'exception';
-    info = {
-      label: pausedOnException ? 'Exception' : 'Runtime Error',
-      tone: pausedOnException ? 'warning' : 'error',
-      explain: pausedOnException
-        ? 'The program is paused on an exception. Continue stepping to see whether your code handles it.'
-        : explainException(error, 'The program raised an exception at runtime. Review the original message and the highlighted line when available.'),
-      message: error.message || 'Runtime error.',
-      details: error.traceback,
-      detailsLabel: 'Stack trace',
-    };
-  }
-
-  info.meta = metaBits.join(' · ');
-  renderErrorPanel(info);
+  renderFromDiagnostics();
 }
 
 function updateExpectedMatch(state) {
-  if (!runExpected() || !state || state.status !== 'finished' || !state.result || typeof state.result !== 'object') {
+  if (!runExpected() || !state || state.status !== 'finished') {
     els.expectedMatch.hidden = true;
     return;
   }
-  const compare = compareRunOutput(state.result, runExpected());
+  const compare = compareStateOutput(state, runExpected());
   if (!compare || compare.ok === null) {
     els.expectedMatch.hidden = true;
     return;
@@ -2156,16 +3665,17 @@ function updateExpectedMatch(state) {
 }
 
 function resetInspection() {
+  dispatch({ type: 'VIEW_STATE_SET', state: null });
   renderScopes([]);
-  renderStdout('');
+  renderStdout(null);
   renderResult(null);
-  renderError(null);
   els.expectedMatch.hidden = true;
   els.runMeta.textContent = 'Not started';
   els.positionChip.textContent = '—';
   setCurrentLine(null);
   app.lastState = null;
-  app.viewState = null;
+  renderError(null, null);
+  renderSubmitReport();
   renderBoardStatus(null);
   updateTraceUI();
 }
@@ -2224,8 +3734,46 @@ function loadLanguageCode(next) {
   els.dirtyDot.hidden = !isDirtyNow();
 }
 
+function applyModeUI() {
+  const standard = app.executionMode === STANDARD;
+  els.argsField.hidden = standard;
+  els.stdinField.hidden = !standard;
+  els.cliArgsField.hidden = !standard;
+  updateArgsHint();
+  updateControls();
+}
+
+function switchExecutionMode(next) {
+  const mode = next === STANDARD ? STANDARD : LEETCODE;
+  if (mode === app.executionMode) return;
+  if (app.busy || app.suggesting || app.mode === 'debugging') {
+    if (els.modeSelect) els.modeSelect.value = app.executionMode;
+    return;
+  }
+  const oldId = app.sessionId;
+  if (oldId) api('DELETE', `/api/sessions/${oldId}`, undefined, 10000).catch(() => {});
+  dispatch({ type: 'EXECUTION_MODE_SET', mode });
+  if (!app.testcases.length) {
+    dispatch({ type: 'TESTCASE_SET', items: defaultTestcasesForMode(mode), active: 0 });
+  }
+  resetInspection();
+  setMode('editing');
+  setStatus('idle', 'Idle');
+  applyModeUI();
+  renderTestcases();
+  loadActiveTestcase();
+  showTestcaseNotice('');
+  setSideHint(mode === STANDARD
+    ? 'Standard Mode runs the complete program entry point with optional stdin and CLI arguments.'
+    : 'LeetCode Mode runs the selected method on the active test case.');
+  updateExpected();
+  scheduleEditorRender();
+  refreshMethods({ quiet: true });
+  save();
+}
+
 function changeLanguage(next) {
-  if (app.busy || app.mode === 'debugging') return;
+  if (app.busy || app.suggesting || app.mode === 'debugging') return;
   if (!next || next === app.language) return;
   const meta = langMeta(next);
   if (!meta || !meta.adapter || !meta.runtime?.available) {
@@ -2234,9 +3782,11 @@ function changeLanguage(next) {
     return;
   }
   app.codeByLang[app.language] = els.codeInput.value;
-  if (app.sessionId) endSession();
-  app.runToken += 1;
-  app.lastRun = null;
+  const oldId = app.sessionId;
+  if (oldId) api('DELETE', `/api/sessions/${oldId}`, undefined, 10000).catch(() => {});
+  dispatch({ type: 'SESSION_INVALIDATE' });
+  clearTestcaseStatuses();
+  showTestcaseNotice('');
 
   app.language = next;
   els.languageSelect.value = next;
@@ -2247,7 +3797,6 @@ function changeLanguage(next) {
   updateEngineInfo();
   updateBpCount();
   resetInspection();
-  resetTrace();
   setMode('editing');
   setStatus('idle', 'Idle');
   setSideHint(`Ready. Write ${meta.label} code, then press Run.`);
@@ -2264,18 +3813,73 @@ function updateExpected() {
     return;
   }
   if (app.viewState) updateExpectedMatch(app.viewState);
-  else updateExpectedMatch(app.lastState || { status: 'idle' });
+  else updateExpectedMatch(null);
 }
 
 /* --------------------------------------------------------------------------
    initialization
    -------------------------------------------------------------------------- */
+function isEditableForArrowStepping(target) {
+  if (!(target instanceof Element)) return false;
+  return !!target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="separator"]');
+}
+
+function handleTestcaseFieldEdit(hint) {
+  if (app.mode === 'debugging' || app.busy || app.suggesting) return;
+  updateActiveTestcaseFromEditor();
+  els.expectedMatch.hidden = true;
+  clearTestcaseStatuses();
+  updateExpected();
+  const hadSession = !!(app.sessionId || app.trace.length || getState().submit.summary || app.lastRun);
+  if (hadSession) invalidateRun(hint);
+  else setSideHint(hint);
+  saveSoon();
+}
+
 function bindEvents() {
   initPaneSplitter();
 
   els.codeInput.addEventListener('input', onCodeInput);
   els.codeInput.addEventListener('scroll', () => syncScroll(), { passive: true });
   els.codeInput.addEventListener('keydown', onCodeKeydown);
+  const toggleFind = (open = true) => {
+    els.editorFind.hidden = !open;
+    els.findToggle.setAttribute('aria-expanded', String(open));
+    if (open) { els.findInput.focus(); els.findInput.select(); }
+    else els.codeInput.focus();
+  };
+  const findNext = () => {
+    const query = els.findInput.value;
+    if (!query) return;
+    const source = els.codeInput.value;
+    const from = els.codeInput.selectionEnd;
+    const index = source.indexOf(query, from >= source.length ? 0 : from);
+    if (index < 0) { showToast('No more matches.', 'info'); return; }
+    els.codeInput.focus();
+    els.codeInput.setSelectionRange(index, index + query.length);
+    syncScroll({ immediate: true });
+  };
+  els.findToggle.addEventListener('click', () => toggleFind(els.editorFind.hidden));
+  els.findClose.addEventListener('click', () => toggleFind(false));
+  els.findNextBtn.addEventListener('click', findNext);
+  els.findInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); findNext(); } });
+  els.replaceBtn.addEventListener('click', () => {
+    const query = els.findInput.value;
+    const start = els.codeInput.selectionStart;
+    const end = els.codeInput.selectionEnd;
+    if (query && els.codeInput.value.slice(start, end) === query) {
+      replaceEditorRange(start, end, els.replaceInput.value);
+      findNext();
+    } else findNext();
+  });
+  els.replaceAllBtn.addEventListener('click', () => {
+    const query = els.findInput.value;
+    if (!query) return;
+    const source = els.codeInput.value;
+    const replacement = source.split(query).join(els.replaceInput.value);
+    if (source !== replacement) replaceEditorRange(0, source.length, replacement);
+    showToast(`Replaced ${source.split(query).length - 1} match(es).`, 'info');
+  });
 
   els.gutter.addEventListener('click', (e) => {
     const row = e.target.closest('.gutter-line');
@@ -2284,50 +3888,74 @@ function bindEvents() {
   });
 
   els.languageSelect.addEventListener('change', () => changeLanguage(els.languageSelect.value));
-
-  els.methodSelect.addEventListener('change', () => {
-    if (app.mode === 'debugging' || app.busy) return;
-    app.method = els.methodSelect.value;
-    if (app.method) app.methodByLang[app.language] = app.method;
-    updateArgsHint();
-    invalidateRun('Entry method changed. Run to start a fresh session.');
-    save();
+  if (els.modeSelect) els.modeSelect.addEventListener('change', () => switchExecutionMode(els.modeSelect.value));
+  if (els.themeToggle) els.themeToggle.addEventListener('click', toggleTheme);
+  if (els.helpToggle) els.helpToggle.addEventListener('click', () => setGuideOpen(true));
+  if (els.footerGuide) els.footerGuide.addEventListener('click', () => setGuideOpen(true));
+  if (els.footerShare) els.footerShare.addEventListener('click', shareTrace);
+  if (els.guideClose) els.guideClose.addEventListener('click', () => closeGuide());
+  if (els.guideSkip) els.guideSkip.addEventListener('click', () => closeGuide());
+  if (els.guideDone) els.guideDone.addEventListener('click', startCodingFromGuide);
+  if (els.guideOverlay) els.guideOverlay.addEventListener('click', (e) => {
+    if (e.target === els.guideOverlay && !els.guideOverlay.classList.contains('first-run')) closeGuide();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && els.guideOverlay && !els.guideOverlay.hidden && !els.guideOverlay.classList.contains('first-run')) closeGuide();
   });
 
-  els.testcaseInput.addEventListener('input', () => {
-    if (app.mode === 'debugging') return;
-    app.input = els.testcaseInput.value;
-    updateActiveTestcaseFromEditor();
-    els.expectedMatch.hidden = true;
-    saveSoon();
-    invalidateRun('Test case changed. Run to start a fresh session.');
-  });
-
-  els.expectedValue.addEventListener('input', () => {
-    if (app.mode === 'debugging') return;
-    updateActiveTestcaseFromEditor();
-    updateExpected();
-    saveSoon();
-  });
+  els.testcaseInput.addEventListener('input', () => handleTestcaseFieldEdit('Arguments changed. Run to start a fresh session.'));
+  els.stdinInput.addEventListener('input', () => handleTestcaseFieldEdit('Stdin changed. Run to start a fresh session.'));
+  els.cliArgsInput.addEventListener('input', () => handleTestcaseFieldEdit('CLI arguments changed. Run to start a fresh session.'));
+  els.expectedValue.addEventListener('input', () => handleTestcaseFieldEdit('Expected output changed. Run to start a fresh session.'));
 
   els.addTestcaseBtn.addEventListener('click', addTestcase);
-  els.runBtn.addEventListener('click', startSession);
+  els.getTestcasesBtn.addEventListener('click', suggestTestcases);
+  els.restoreTestcasesBtn.addEventListener('click', restoreTestcases);
+  els.runBtn.addEventListener('click', () => startRun('run'));
+  els.submitBtn.addEventListener('click', submitAll);
+  els.debugBtn.addEventListener('click', () => startRun('debug'));
   els.prevBtn.addEventListener('click', previousStep);
   els.nextBtn.addEventListener('click', nextStep);
   els.stopBtn.addEventListener('click', stopSession);
   els.editCodeBtn.addEventListener('click', editCode);
 
+  if (els.diagPrev) els.diagPrev.addEventListener('click', () => selectDiagnostic(app.diagIndex - 1));
+  if (els.diagNext) els.diagNext.addEventListener('click', () => selectDiagnostic(app.diagIndex + 1));
+  const jumpToDiagnostic = () => {
+    const diag = currentDiagnostic();
+    if (!diag?.line) return;
+    revealLine(diag.line);
+    els.codeInput.focus({ preventScroll: true });
+    syncScroll({ immediate: true });
+  };
+  if (els.diagLocation) els.diagLocation.addEventListener('click', jumpToDiagnostic);
+  if (els.diagSource) els.diagSource.addEventListener('click', jumpToDiagnostic);
+
   document.addEventListener('keydown', (e) => {
     const mod = e.ctrlKey || e.metaKey;
-    if (mod && e.key === 'Enter') {
+    if (mod && e.key.toLowerCase() === 'f' && !e.altKey && !e.shiftKey) {
       e.preventDefault();
-      startSession();
+      toggleFind(true);
       return;
     }
-    if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+    if (mod && e.key === 'Enter' && !e.altKey && !e.shiftKey) {
+      if (app.mode === 'debugging' || app.busy || app.suggesting) return;
       e.preventDefault();
-      if (e.key === 'ArrowLeft') previousStep();
-      else nextStep();
+      startRun('run');
+      return;
+    }
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.isComposing) return;
+    if (app.mode !== 'debugging') return;
+    if (isEditableForArrowStepping(e.target)) return;
+    if (e.key === 'ArrowLeft') {
+      if (!canPrevious()) return;
+      e.preventDefault();
+      previousStep();
+    } else {
+      if (!canNext()) return;
+      e.preventDefault();
+      nextStep();
     }
   });
 
@@ -2343,6 +3971,12 @@ function bindEvents() {
   });
 }
 
+function clampIndex(index, count) {
+  if (!count) return 0;
+  const n = Number.isInteger(index) ? index : 0;
+  return Math.max(0, Math.min(n, count - 1));
+}
+
 function restoreSaved() {
   const saved = loadSaved();
   app.codeByLang = saved.codeByLang && typeof saved.codeByLang === 'object' ? saved.codeByLang : {};
@@ -2352,10 +3986,6 @@ function restoreSaved() {
   app.input = typeof saved.input === 'string' ? saved.input : '';
   app.expected = typeof saved.expected === 'string' ? saved.expected : '';
   app.problem = saved.problem && typeof saved.problem === 'object' ? saved.problem : null;
-  app.testcases = Array.isArray(saved.testcases)
-    ? saved.testcases.filter(Boolean).map(normalizeTestcase).slice(0, 50)
-    : [];
-  app.activeTestcase = Number.isInteger(saved.activeTestcase) ? saved.activeTestcase : 0;
 
   const supported = (id) => {
     const meta = langMeta(id);
@@ -2366,52 +3996,74 @@ function restoreSaved() {
     const first = app.boot.languages.find((l) => l.adapter && l.runtime?.available);
     app.language = first?.id || app.boot.languages[0]?.id || 'python3';
   }
-
   app.exampleId = (app.boot.examples || []).some((e) => e.id === saved.exampleId)
     ? saved.exampleId
     : (app.boot.examples[0]?.id || 'two-sum');
+
+  const activeMode = saved.executionMode === STANDARD ? STANDARD : LEETCODE;
+  const savedSets = saved.testcaseSets && typeof saved.testcaseSets === 'object' ? saved.testcaseSets : null;
+  const normalizeItems = (list) => (Array.isArray(list)
+    ? list.filter(Boolean).map((tc, i) => normalizeTestcase(tc, i)).slice(0, 50)
+    : []);
+  let leetItems = savedSets ? normalizeItems(savedSets.leetcode?.items) : [];
+  let stdItems = savedSets ? normalizeItems(savedSets.standard?.items) : [];
+  if (!leetItems.length) {
+    if (!savedSets && Array.isArray(saved.testcases) && saved.testcases.length) {
+      leetItems = normalizeItems(saved.testcases);
+      if (leetItems.length) {
+        const first = { ...leetItems[0] };
+        if (typeof saved.input === 'string') first.input = saved.input;
+        if (typeof saved.expected === 'string') first.expected = saved.expected;
+        leetItems[0] = first;
+      }
+    }
+    if (!leetItems.length) {
+      leetItems = buildTestcasesFromProblem(app.problem || problemFromExample(currentExample()));
+    }
+  }
+  if (!stdItems.length) stdItems = defaultTestcasesForMode(STANDARD);
+
+  const leetActive = clampIndex(
+    savedSets ? savedSets.leetcode?.active : saved.activeTestcase,
+    leetItems.length,
+  );
+  const stdActive = clampIndex(savedSets ? savedSets.standard?.active : 0, stdItems.length);
+
+  dispatch({
+    type: 'HYDRATE',
+    theme: getState().theme,
+    executionMode: activeMode,
+    testcaseSets: {
+      leetcode: { items: leetItems, active: leetActive },
+      standard: { items: stdItems, active: stdActive },
+    },
+  });
 }
 
 function initializeFromSaved() {
   els.languageSelect.value = app.language;
-
-  const savedInput = app.input;
-  const savedExpected = app.expected;
 
   loadLanguageCode(app.language);
 
   const ex = currentExample();
   if (!app.problem && ex) app.problem = problemFromExample(ex);
 
-  if (app.testcases.length) {
-    app.activeTestcase = Math.max(0, Math.min(app.activeTestcase, app.testcases.length - 1));
-    renderTestcases();
-    loadActiveTestcase();
-  } else {
-    const problem = app.problem || problemFromExample(ex);
-    const list = buildTestcasesFromProblem(problem);
-    if (savedInput && savedInput.trim()) list[0].input = savedInput;
-    if (savedExpected) list[0].expected = savedExpected;
-    setTestcases(list, { active: 0 });
+  if (!app.testcases.length) {
+    dispatch({ type: 'TESTCASE_SET', items: defaultTestcasesForMode(app.executionMode), active: 0 });
   }
-
-  if (savedInput && savedInput.trim() && els.testcaseInput.value !== savedInput) {
-    els.testcaseInput.value = savedInput;
-    const tc = getActiveTestcase();
-    if (tc) tc.input = savedInput;
-  }
-  if (savedExpected) els.expectedValue.value = savedExpected;
-  app.input = els.testcaseInput.value;
-  app.expected = els.expectedValue.value;
+  applyModeUI();
+  renderTestcases();
+  loadActiveTestcase();
 
   updateFileName();
   updateEngineInfo();
   updateBpCount();
   resetInspection();
-  resetTrace();
   setMode('editing');
   setStatus('idle', 'Idle');
-  setSideHint('Ready. Press Run to start a session.');
+  setSideHint(app.executionMode === STANDARD
+    ? 'Ready. Provide optional stdin or CLI arguments, then press Run.'
+    : 'Ready. Press Run to execute the selected test case, or Debug to pause at the entry point.');
   renderEditor();
   updateExpected();
   updateControls();
@@ -2472,8 +4124,9 @@ async function applyDeepLink() {
   }
   if (wantSlug) await loadProblemHandoff(wantSlug, { keepCode: !!wantCode, quiet: false });
 
+  dispatch({ type: 'SESSION_INVALIDATE' });
+  clearTestcaseStatuses();
   resetInspection();
-  resetTrace();
   setMode('editing');
   setStatus('idle', 'Idle');
   updateExpected();
@@ -2481,6 +4134,8 @@ async function applyDeepLink() {
 }
 
 async function init() {
+  applyTheme(initialTheme, { persist: false });
+  configureFooterLinks();
   bindEvents();
 
   try {
@@ -2490,6 +4145,7 @@ async function init() {
     setStatus('error', 'Offline');
     setSideHint('Could not reach the local TRACE server.');
     showToast(`Could not load TRACE: ${e.message}`, 'error', 12000);
+    startWelcome(() => maybeShowGuide());
     return;
   }
 
@@ -2498,7 +4154,10 @@ async function init() {
   initializeFromSaved();
   await applyDeepLink();
   await refreshMethods({ quiet: true });
-  setSideHint('Ready. Press Run to start a session.');
+  setSideHint(app.executionMode === STANDARD
+    ? 'Ready. Provide optional stdin or CLI arguments, then press Run.'
+    : 'Ready. Press Run to start a session.');
+  startWelcome(() => maybeShowGuide());
 }
 
 init();

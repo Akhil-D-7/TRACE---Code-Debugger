@@ -6,14 +6,33 @@
  * change), so the program stops exactly at method entry. From there the Node
  * inspector protocol provides real breakpoints, stepping, scopes and eval.
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { pathToFileURL, fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+import Module from 'node:module';
 import { SessionBase } from './base.js';
+import {
+  attachDiagnostic, makeDiagnostic, DIAGNOSTIC_CATEGORIES,
+} from '../errors.js';
 
 const RESULT_MARKER = '__LEETSCOPE_RESULT__';
+const DONE_MARKER = '__LEETSCOPE_DONE__';
+
+const STANDARD_PRELOAD = `'use strict';
+const fs = require('fs');
+let emitted = false;
+function emitDone() {
+  if (emitted) return;
+  emitted = true;
+  const code = Number.isInteger(process.exitCode) ? process.exitCode : 0;
+  try { fs.writeSync(1, ${JSON.stringify(DONE_MARKER)} + JSON.stringify({ exitCode: code }) + '\\n'); } catch {}
+}
+process.on('exit', emitDone);
+process.on('beforeExit', emitDone);
+`;
 
 // Harness globals and runtime/module bindings never belong in the user's
 // variable panel. User declarations keep their own names.
@@ -372,51 +391,104 @@ export class JsSession extends SessionBase {
     this.dir = null;
     this.pendingSetBreakpoints = false;
     this.exceptionText = null;
+    this.exceptionEvents = new Map();
     this.reasonLabel = 'entry';
+    this.standardMode = cfg.executionMode === 'standard';
+    this.entryReached = false;
+    this.doneInfo = null;
+    this.standardFinishTimer = null;
+    this.exitWaiters = [];
+    this.userFileName = 'solution.js';
+    this.typescript = cfg.language === 'typescript';
+    this.launchError = null;
   }
 
   async start() {
     const isTypeScript = this.cfg.language === 'typescript';
     const ext = isTypeScript ? '.ts' : '.js';
     const method = this.method;
-    const injected = injectDebugger(this.cfg.code, method);
-    if (!injected) {
-      throw new Error(`Could not locate the body of "${method}". Select a method that has a block body.`);
+    this.userFileName = 'solution' + ext;
+    this.dir = await fs.mkdtemp(path.join(os.tmpdir(), 'leetscope-js-'));
+    const file = path.join(this.dir, this.userFileName);
+    this.userFile = file;
+    this.userCodeLines = (this.cfg.code || '').split('\n').length;
+    try {
+      await this.validateUserSyntax(this.cfg.code || '');
+    } catch (e) {
+      try { await fs.rm(this.dir, { recursive: true, force: true }); } catch { /* ignore */ }
+      throw e;
     }
 
-    const harness = buildHarness({
-      code: injected,
-      method,
-      args: this.args,
-      params: this.params,
-      isTypeScript,
-    });
-    this.userStartLine0 = harness.userStartLine0;
-    this.userCodeLines = injected.split('\n').length;
-    this.userLineCount = harness.text.split('\n').length;
+    let nodeArgs;
+    if (this.standardMode) {
+      // Standard Mode runs the complete script unchanged. A preload registers
+      // completion reporting without shifting any user line numbers.
+      await fs.writeFile(file, this.cfg.code || '', 'utf8');
+      const preloadFile = path.join(this.dir, 'trace-preload.cjs');
+      await fs.writeFile(preloadFile, STANDARD_PRELOAD, 'utf8');
+      this.userStartLine0 = 0;
+      this.userCodeLines = (this.cfg.code || '').split('\n').length;
+      this.userLineCount = this.userCodeLines;
+      nodeArgs = [
+        '--inspect-brk=127.0.0.1:0',
+        '--no-warnings',
+        '--stack-size=2000',
+        '--require', preloadFile,
+        file,
+        ...(this.cfg.cliArgs || []).map((a) => String(a)),
+      ];
+    } else {
+      const injected = injectDebugger(this.cfg.code, method);
+      if (!injected) {
+        const diag = makeDiagnostic({
+          category: DIAGNOSTIC_CATEGORIES.INVALID_INPUT,
+          errorType: 'EntryPointError',
+          message: `Could not locate the body of "${method}". Select a method that has a block body.`,
+          file: this.userFileName,
+          phase: 'resolve',
+        });
+        throw attachDiagnostic(new Error(diag.message), {
+          diagnostic: diag, diagnostics: [diag], category: diag.category, phase: 'resolve',
+        });
+      }
 
-    this.dir = await fs.mkdtemp(path.join(os.tmpdir(), 'leetscope-js-'));
-    const file = path.join(this.dir, 'solution' + ext);
-    this.userFile = file;
-    await fs.writeFile(file, harness.text, 'utf8');
+      const harness = buildHarness({
+        code: injected,
+        method,
+        args: this.args,
+        params: this.params,
+        isTypeScript,
+      });
+      this.userStartLine0 = harness.userStartLine0;
+      this.userCodeLines = injected.split('\n').length;
+      this.userLineCount = harness.text.split('\n').length;
+      await fs.writeFile(file, harness.text, 'utf8');
+      nodeArgs = [
+        '--inspect-brk=127.0.0.1:0',
+        '--no-warnings',
+        '--stack-size=2000',
+        file,
+      ];
+    }
 
-    const nodeArgs = [
-      '--inspect-brk=127.0.0.1:0',
-      '--no-warnings',
-      '--stack-size=2000',
-      file,
-    ];
     this.child = spawn(process.execPath, nodeArgs, {
       cwd: this.dir,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       env: { ...process.env, NODE_OPTIONS: '' },
     });
+    try {
+      if (this.standardMode && typeof this.cfg.stdin === 'string' && this.cfg.stdin.length) {
+        this.child.stdin.write(this.cfg.stdin);
+      }
+      this.child.stdin.end();
+    } catch { /* ignore */ }
 
     this.child.stdout.setEncoding('utf8');
     this.child.stderr.setEncoding('utf8');
     this.child.stdout.on('data', (d) => {
       this.rawOut += d;
+      if (this.rawOut.length > 800_000) this.rawOut = this.rawOut.slice(-600_000);
       this.maybeFinishFromStdout();
     });
     this.child.stderr.on('data', (d) => {
@@ -424,11 +496,133 @@ export class JsSession extends SessionBase {
       if (this.rawErr.length > 200_000) this.rawErr = this.rawErr.slice(-150_000);
     });
     this.child.on('exit', (code, signal) => this.onExit(code, signal));
-    this.child.on('error', (e) => this.fail(`Could not start Node: ${e.message}`));
+    this.child.on('error', (e) => {
+      const message = `Could not start Node: ${e.message}`;
+      const diagnostic = makeDiagnostic({
+        category: DIAGNOSTIC_CATEGORIES.DEBUGGER,
+        errorType: 'LaunchError',
+        message,
+        phase: 'start',
+      });
+      this.launchError = attachDiagnostic(new Error(message), {
+        diagnostic, diagnostics: [diagnostic], category: diagnostic.category, phase: 'start',
+      });
+      this.rejectExitWaiters(this.launchError);
+      this.fail(message, {
+        code: 'NODE_LAUNCH',
+        category: diagnostic.category,
+        phase: 'start',
+        diagnostic,
+        diagnostics: [diagnostic],
+      });
+    });
 
-    const wsUrl = await this.waitForWsUrl(8000);
-    await this.connect(wsUrl);
-    await this.runToEntry();
+    let wsUrl;
+    try {
+      wsUrl = await this.waitForWsUrl(8000);
+      await this.connect(wsUrl);
+      await this.runToEntry();
+    } catch (e) {
+      const err = e instanceof Error ? e : new Error(String(e));
+      if (!err.category) {
+        const diag = makeDiagnostic({
+          category: DIAGNOSTIC_CATEGORIES.DEBUGGER,
+          errorType: 'NodeInspectorError',
+          message: err.message,
+          phase: 'start',
+        });
+        err.category = diag.category;
+        err.diagnostic = diag;
+        err.diagnostics = [diag];
+      }
+      throw err;
+    }
+  }
+
+  async validateUserSyntax(code) {
+    if (!code.trim()) return;
+    let checkCode = code;
+    if (this.typescript && typeof Module.stripTypeScriptTypes === 'function') {
+      const originalEmit = process.emitWarning;
+      process.emitWarning = function suppressedStripWarning(warning, ...args) {
+        const type = typeof args[0] === 'string' ? args[0] : args[0]?.type;
+        const text = typeof warning === 'string' ? warning : warning?.message;
+        if (type === 'ExperimentalWarning' && /stripTypeScriptTypes/i.test(String(text || ''))) return;
+        return originalEmit.call(process, warning, ...args);
+      };
+      try {
+        checkCode = Module.stripTypeScriptTypes(code, { mode: 'strip' });
+      } catch (e) {
+        const stack = String(e.stack || `${e.name || 'SyntaxError'}: ${e.message || e}`);
+        const lines = stack.split(/\r?\n/);
+        let line = null;
+        let column = null;
+        const li = lines.findIndex((l) => /^:\d+$/.test(l.trim()));
+        if (li >= 0) {
+          line = Number.parseInt(lines[li].trim().slice(1), 10);
+          for (let j = li + 1; j < Math.min(lines.length, li + 4); j++) {
+            const caret = lines[j].match(/^(\s*)\^/);
+            if (caret) { column = caret[1].length + 1; break; }
+          }
+        }
+        const message = `SyntaxError: ${e.message || 'Invalid TypeScript syntax'}`;
+        const diag = makeDiagnostic({
+          category: DIAGNOSTIC_CATEGORIES.SYNTAX,
+          errorType: 'SyntaxError',
+          message,
+          file: this.userFileName,
+          line,
+          column,
+          origin: 'user',
+          sourceExcerpt: this.sourceExcerpt(line),
+          details: stack.slice(-4000),
+          stackTrace: message,
+          code: e.code,
+          phase: 'compile',
+        });
+        throw attachDiagnostic(new Error(message), {
+          diagnostic: diag, diagnostics: [diag], category: diag.category, phase: 'compile',
+          line: diag.line, column: diag.column, file: diag.file,
+        });
+      } finally {
+        process.emitWarning = originalEmit;
+      }
+    }
+    if (typeof Module.stripTypeScriptTypes === 'function' && this.typescript) {
+      // fall through to syntax-check the stripped JavaScript below
+    }
+    try {
+      // Parsing only: this never executes user code.
+      new vm.Script(checkCode, { filename: this.userFile });
+    } catch (e) {
+      const message = String(e.message || '');
+      const moduleSyntax = /Cannot use import statement outside a module|Unexpected token 'export'|await is only valid/i.test(message);
+      if (this.standardMode && moduleSyntax) {
+        // Standard Mode runs complete scripts, including Node ESM syntax
+        // (static imports/exports, top-level await). vm.Script only parses
+        // classic scripts, so validate module syntax with Node's own parser.
+        // --check parses without executing user code.
+        await fs.writeFile(this.userFile, checkCode, 'utf8');
+        const check = spawnSync(process.execPath, ['--check', this.userFile], {
+          encoding: 'utf8',
+          windowsHide: true,
+        });
+        if (check.error) throw check.error;
+        if (check.status === 0) return;
+        const raw = String(check.stderr || check.stdout || `${e.name || 'SyntaxError'}: ${message}`).trim();
+        const diag = this.buildJsDiagnostic(raw, { syntax: true, phase: 'compile' });
+        throw attachDiagnostic(new Error(diag.message), {
+          diagnostic: diag, diagnostics: [diag], category: diag.category, phase: 'compile',
+          line: diag.line, column: diag.column, file: diag.file,
+        });
+      }
+      const raw = String(e.stack || `${e.name || 'SyntaxError'}: ${e.message || e}`);
+      const diag = this.buildJsDiagnostic(raw, { syntax: true, phase: 'compile' });
+      throw attachDiagnostic(new Error(diag.message), {
+        diagnostic: diag, diagnostics: [diag], category: diag.category, phase: 'compile',
+        line: diag.line, column: diag.column, file: diag.file,
+      });
+    }
   }
 
   waitForWsUrl(timeoutMs) {
@@ -465,7 +659,14 @@ export class JsSession extends SessionBase {
     this.cdp.on('Debugger.paused', (p) => this.onPaused(p));
     this.cdp.on('Runtime.exceptionThrown', (p) => {
       const d = p.exceptionDetails;
-      this.exceptionText = d?.exception?.description || d?.text || 'Runtime exception';
+      const text = d?.exception?.description || d?.text || 'Runtime exception';
+      if (d?.exceptionId != null) this.exceptionEvents.set(d.exceptionId, text);
+      this.exceptionText = text;
+    });
+    this.cdp.on('Runtime.exceptionRevoked', (p) => {
+      if (p?.exceptionId != null) this.exceptionEvents.delete(p.exceptionId);
+      const remaining = [...this.exceptionEvents.values()];
+      this.exceptionText = remaining.length ? remaining[remaining.length - 1] : null;
     });
 
     await this.cdp.send('Runtime.enable');
@@ -477,15 +678,41 @@ export class JsSession extends SessionBase {
     } catch { /* older Node */ }
   }
 
+  isUserScriptUrl(url) {
+    if (!url || !this.userFile) return false;
+    try {
+      let resolved = url;
+      if (/^file:\/\//i.test(resolved)) resolved = fileURLToPath(resolved);
+      return path.resolve(resolved) === path.resolve(this.userFile);
+    } catch {
+      return false;
+    }
+  }
+
   async runToEntry() {
     const firstPause = this.waitForEvent('Debugger.paused', 12000);
     await this.cdp.send('Runtime.runIfWaitingForDebugger');
-    const first = await firstPause;
-    const entryPause = this.waitForEvent('Debugger.paused', 12000);
-    await this.cdp.send('Debugger.resume');
-    const ev = await entryPause;
+    let ev = await firstPause;
+    if (this.standardMode) {
+      // --inspect-brk pauses at the first executable line of the top-level
+      // script, which is the real entry point for a standard program.
+      const top = ev.callFrames?.[0];
+      let url = this.scripts.get(top?.location?.scriptId) || top?.url || '';
+      if (!this.isUserScriptUrl(url)) {
+        // Some Node versions pause in bootstrap code first. Resume once and
+        // accept the user-script pause; a syntax error rejects via onExit.
+        const nextPause = this.waitForEvent('Debugger.paused', 12000);
+        await this.cdp.send('Debugger.resume');
+        ev = await nextPause;
+      }
+    } else {
+      const entryPause = this.waitForEvent('Debugger.paused', 12000);
+      await this.cdp.send('Debugger.resume');
+      ev = await entryPause;
+    }
 
     this.startPhase = false;
+    this.entryReached = true;
     this.userScriptId = ev.callFrames[0]?.location?.scriptId || null;
     this.reasonLabel = 'entry';
     const state = await this.buildState(ev, 'entry');
@@ -495,20 +722,47 @@ export class JsSession extends SessionBase {
   waitForEvent(name, timeoutMs) {
     return new Promise((resolve, reject) => {
       let done = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        off();
+        const i = this.exitWaiters.indexOf(onExit);
+        if (i >= 0) this.exitWaiters.splice(i, 1);
+      };
+      const onExit = (err) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        reject(err);
+      };
       const off = this.cdp.on(name, (p) => {
         if (done) return;
         done = true;
-        clearTimeout(timer);
-        off();
+        cleanup();
         resolve(p);
       });
+      this.exitWaiters.push(onExit);
       const timer = setTimeout(() => {
         if (done) return;
         done = true;
-        off();
-        reject(new Error('Timed out waiting for the program to reach the selected method.'));
+        cleanup();
+        const error = new Error('Timed out waiting for the program to reach the selected entry point.');
+        const diag = makeDiagnostic({
+          category: DIAGNOSTIC_CATEGORIES.TIMEOUT,
+          errorType: 'TimeoutError',
+          message: error.message,
+          phase: 'startup',
+        });
+        attachDiagnostic(error, { diagnostic: diag, diagnostics: [diag], category: diag.category, phase: 'startup' });
+        reject(error);
       }, timeoutMs);
     });
+  }
+
+  rejectExitWaiters(err) {
+    const waiters = this.exitWaiters.splice(0);
+    for (const reject of waiters) {
+      try { reject(err); } catch { /* ignore */ }
+    }
   }
 
   onPaused(ev) {
@@ -521,7 +775,36 @@ export class JsSession extends SessionBase {
     if (ev.reason === 'other' && !hit && this.lastPause === 'entry') reason = 'entry';
 
     this.lastPause = top?.location?.lineNumber ?? null;
-    this.buildState(ev, reason).then((state) => this.emit(state)).catch((e) => {
+    this.buildState(ev, reason).then((state) => {
+      if (reason === 'exception') {
+        const raw = this.exceptionText
+          || ev.data?.description
+          || (ev.data ? previewFromRemote(ev.data) : '')
+          || 'Runtime exception';
+        const diag = this.buildJsDiagnostic(raw, { syntax: false, phase: 'runtime' });
+        state.error = {
+          message: diag.message,
+          traceback: diag.stackTrace || diag.details || raw,
+          type: diag.errorType,
+          errorType: diag.errorType,
+          category: diag.category,
+          file: diag.file,
+          line: diag.line,
+          column: diag.column,
+          origin: diag.origin,
+          sourceExcerpt: diag.sourceExcerpt,
+          details: diag.details,
+          stackTrace: diag.stackTrace,
+          diagnostic: diag,
+          diagnostics: [diag],
+        };
+        state.diagnostic = diag;
+        state.diagnostics = [diag];
+        state.category = diag.category;
+        if (diag.line != null) state.line = diag.line;
+      }
+      this.emit(state);
+    }).catch((e) => {
       this.fail(`Failed to read debugger state: ${e.message}`);
     });
   }
@@ -592,6 +875,7 @@ export class JsSession extends SessionBase {
       frames,
       scopes,
       stdout: this.cleanStdout(),
+      stderr: this.cleanError(),
       elapsedMs: Date.now() - this.startedAt,
       runtime: isNaN(top?.location?.lineNumber) ? null : undefined,
     };
@@ -605,18 +889,105 @@ export class JsSession extends SessionBase {
   }
 
   cleanStdout() {
+    if (this.standardMode) {
+      const idx = this.rawOut.lastIndexOf(DONE_MARKER);
+      return idx >= 0 ? this.rawOut.slice(0, idx) : this.rawOut;
+    }
     const idx = this.rawOut.indexOf(RESULT_MARKER);
     const out = idx >= 0 ? this.rawOut.slice(0, idx) : this.rawOut;
     return out.replace(/^\n/, '');
   }
 
   cleanError() {
-    let err = this.rawErr || '';
-    err = err.replace(/Debugger listening on ws:\/\/\S+/g, '')
-      .replace(/For help, see: https:\/\/nodejs\.org\/en\/docs\/debugging/g, '')
-      .replace(/Debugger attached\./g, '')
-      .replace(/Waiting for the debugger to disconnect\.\.\./g, '');
-    return err.trim();
+    const raw = String(this.rawErr || '').replace(/\r\n/g, '\n');
+    const isDebuggerNoise = (line) => {
+      const trimmed = line.trim();
+      return /^Debugger listening on ws:\/\/\S+$/.test(trimmed)
+        || /^For help, see: https:\/\/nodejs\.org\/\S*debugging$/.test(trimmed)
+        || trimmed === 'Debugger attached.'
+        || trimmed === 'Waiting for the debugger to disconnect...';
+    };
+    return raw.split('\n').filter((line) => !isDebuggerNoise(line)).join('\n');
+  }
+
+  sourceExcerpt(line) {
+    if (!line || line < 1) return null;
+    const lines = String(this.cfg.code || '').split(/\r?\n/);
+    const text = lines[line - 1];
+    if (text == null) return null;
+    return text.length > 500 ? text.slice(0, 500) : text;
+  }
+
+  parseUserLocation(text) {
+    const raw = String(text || '').replace(/\r/g, '');
+    const lines = raw.split('\n');
+    // V8 stack frames carry line and column directly.
+    for (const line of lines) {
+      const m = line.match(/^\s*at\s+(?:(.*?)\s+\()?(.+?):(\d+):(\d+)\)?\s*$/);
+      if (!m) continue;
+      const [, , file, lineText, colText] = m;
+      let resolved = file;
+      try {
+        if (/^file:\/\//i.test(resolved)) resolved = fileURLToPath(resolved);
+      } catch {
+        continue;
+      }
+      if (!this.userFile || path.resolve(resolved) !== path.resolve(this.userFile)) continue;
+      const genLine = Number.parseInt(lineText, 10);
+      const userLine = genLine - this.userStartLine0;
+      if (!(userLine >= 1 && userLine <= this.userCodeLines)) continue;
+      const col = Number.parseInt(colText, 10);
+      return { line: userLine, column: Number.isInteger(col) && col > 0 ? col : null };
+    }
+    // Syntax errors point at `file:line` and then draw a caret line.
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].trim().match(/^(.+?\.[cm]?[jt]sx?):(\d+)$/);
+      if (!m) continue;
+      let resolved = m[1];
+      try {
+        if (/^file:\/\//i.test(resolved)) resolved = fileURLToPath(resolved);
+      } catch { /* ignore */ }
+      if (!this.userFile || path.resolve(resolved) !== path.resolve(this.userFile)) continue;
+      const genLine = Number.parseInt(m[2], 10);
+      const userLine = genLine - this.userStartLine0;
+      if (!(userLine >= 1 && userLine <= this.userCodeLines)) continue;
+      let column = null;
+      for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
+        const caret = lines[j].match(/^(\s*)\^/);
+        if (caret) {
+          column = caret[1].length + 1;
+          break;
+        }
+      }
+      return { line: userLine, column };
+    }
+    return { line: null, column: null };
+  }
+
+  buildJsDiagnostic(textInput, opts = {}) {
+    const raw = String(textInput || '').replace(/\r/g, '');
+    const lines = raw.split('\n');
+    let header = lines.find((l) => /^[A-Za-z_$][\w$]*(?:Error|Exception)\b/.test(l.trim()))?.trim()
+      || lines.find((l) => /^[A-Za-z_$][\w$]*(?:Error|Exception):/.test(l.trim()))?.trim()
+      || firstMeaningfulLine(raw);
+    let errorType = header.match(/^([A-Za-z_$][\w$]*(?:Error|Exception))\b/)?.[1] || 'Error';
+    const loc = this.parseUserLocation(raw);
+    const category = opts.syntax ? DIAGNOSTIC_CATEGORIES.SYNTAX : DIAGNOSTIC_CATEGORIES.RUNTIME;
+    const formatted = this.formatUserStack(raw);
+    const diag = makeDiagnostic({
+      category,
+      errorType,
+      message: header,
+      file: this.userFileName,
+      line: loc.line,
+      column: loc.column,
+      origin: 'user',
+      sourceExcerpt: this.sourceExcerpt(loc.line),
+      details: raw.slice(-8000),
+      stackTrace: formatted,
+      phase: opts.phase || 'runtime',
+    });
+    return diag;
   }
 
   /**
@@ -675,13 +1046,42 @@ export class JsSession extends SessionBase {
    * the complete result record, finalize the session, and then disconnect the
    * inspector so the child can exit naturally.
    */
+  parseDoneRecord() {
+    const idx = this.rawOut.lastIndexOf(DONE_MARKER);
+    if (idx < 0) return null;
+    const after = this.rawOut.slice(idx + DONE_MARKER.length);
+    const nl = after.indexOf('\n');
+    if (nl < 0) return null;
+    try {
+      const parsed = JSON.parse(after.slice(0, nl));
+      return parsed && typeof parsed === 'object' ? parsed : { exitCode: 0 };
+    } catch {
+      return { exitCode: 0 };
+    }
+  }
+
+  scheduleStandardFinalize(delay = 60) {
+    if (this.finishedEmitted || this.disposed || this.standardFinishTimer) return;
+    this.standardFinishTimer = setTimeout(() => {
+      this.standardFinishTimer = null;
+      if (!this.finishedEmitted && !this.disposed) {
+        this.finalizeStandard(this.child?.exitCode ?? null);
+      }
+    }, delay);
+    this.standardFinishTimer.unref?.();
+  }
+
   maybeFinishFromStdout() {
     if (this.finishedEmitted || this.disposed) return;
+    if (this.standardMode) {
+      if (this.startPhase || this.parseDoneRecord() == null) return;
+      this.scheduleStandardFinalize(60);
+      return;
+    }
     const idx = this.rawOut.indexOf(RESULT_MARKER);
     if (idx < 0) return;
     const after = this.rawOut.slice(idx + RESULT_MARKER.length);
     if (after.indexOf('\n') < 0) return; // record not fully flushed yet
-    this.exited = true;
     this.finalize(null);
     // Disconnect so the child is allowed to terminate; kill as a fallback for
     // user code that leaves timers/handles running.
@@ -693,10 +1093,28 @@ export class JsSession extends SessionBase {
 
   async onExit(code) {
     this.exited = true;
-    // Give the pause handler a moment to win the race when both happen.
-    await new Promise((r) => setTimeout(r, 30));
+    if (this.startPhase) {
+      const raw = this.cleanError() || this.exceptionText
+        || `The program exited with code ${code} before reaching the entry point.`;
+      const syntax = /SyntaxError|Unexpected token|Missing initializer|Unexpected end of input|Unterminated/i.test(raw);
+      const diag = this.buildJsDiagnostic(raw, { syntax, phase: 'startup' });
+      const error = attachDiagnostic(new Error(diag.message), {
+        diagnostic: diag,
+        diagnostics: [diag],
+        category: diag.category,
+        phase: diag.phase,
+        line: diag.line,
+        column: diag.column,
+        file: diag.file,
+      });
+      this.rejectExitWaiters(error);
+      return;
+    }
+    // Give the pause handler / stdout marker a moment to win the race.
+    await new Promise((r) => setTimeout(r, 45));
     if (this.disposed || this.finishedEmitted) return;
-    this.finalize(code);
+    if (this.standardMode) this.finalizeStandard(code);
+    else this.finalize(code);
   }
 
   finalize(code) {
@@ -711,24 +1129,120 @@ export class JsSession extends SessionBase {
         frames: [],
         scopes: [],
         stdout: this.cleanStdout(),
+        stderr: this.cleanError(),
         result: { value: res.value, lc: res.value },
         elapsedMs: Date.now() - this.startedAt,
-        exitCode: code,
+        exitCode: code ?? 0,
       });
       return;
     }
     const errorText = res && res.error ? res.error : this.cleanError() || this.exceptionText || `Process exited with code ${code}.`;
-    const formatted = this.formatUserStack(errorText);
+    const syntax = !this.entryReached && /SyntaxError|Unexpected token|Unexpected end of input|Unterminated/i.test(errorText);
+    const diag = this.buildJsDiagnostic(errorText, { syntax, phase: syntax ? 'compile' : 'runtime' });
     this.emit({
       status: 'error',
       reason: 'error',
-      line: null,
+      line: diag.line,
+      column: diag.column,
       frames: [],
       scopes: [],
       stdout: this.cleanStdout(),
-      error: { message: firstMeaningfulLine(formatted), traceback: formatted },
+      stderr: this.cleanError(),
+      category: diag.category,
+      diagnostic: diag,
+      diagnostics: [diag],
+      exitCode: code,
+      error: {
+        message: diag.message,
+        traceback: diag.stackTrace || diag.details || errorText,
+        type: diag.errorType,
+        errorType: diag.errorType,
+        phase: diag.phase,
+        category: diag.category,
+        file: diag.file,
+        line: diag.line,
+        column: diag.column,
+        origin: diag.origin,
+        sourceExcerpt: diag.sourceExcerpt,
+        details: diag.details,
+        stackTrace: diag.stackTrace,
+        diagnostic: diag,
+        diagnostics: [diag],
+      },
       elapsedMs: Date.now() - this.startedAt,
     });
+  }
+
+  finalizeStandard(code) {
+    if (this.finishedEmitted || this.disposed) return;
+    this.finishedEmitted = true;
+    const done = this.parseDoneRecord();
+    const exitCode = done && Number.isInteger(done.exitCode)
+      ? done.exitCode
+      : (Number.isInteger(code) ? code : null);
+    const stdout = this.cleanStdout();
+    const stderr = this.cleanError();
+    const realizedCode = exitCode == null ? 0 : exitCode;
+    // A non-zero exit is an error only when Node reported an uncaught
+    // exception. An explicit process.exit(2) is an exit outcome.
+    const hasException = !!this.exceptionText;
+    if (realizedCode === 0 || !hasException) {
+      this.emit({
+        status: 'finished',
+        reason: 'finished',
+        line: null,
+        frames: [],
+        scopes: [],
+        stdout,
+        stderr,
+        result: null,
+        exitCode: realizedCode,
+        elapsedMs: Date.now() - this.startedAt,
+      });
+    } else {
+      const exception = this.exceptionText || '';
+      const raw = (exception && exception.includes(this.userFileName))
+        ? exception
+        : (stderr || exception || `Process exited with code ${realizedCode}.`);
+      const syntax = !this.entryReached && /SyntaxError|Unexpected token|Unexpected end of input|Unterminated/i.test(raw);
+      const diag = this.buildJsDiagnostic(raw, { syntax, phase: syntax ? 'compile' : 'runtime' });
+      this.emit({
+        status: 'error',
+        reason: 'error',
+        line: diag.line,
+        column: diag.column,
+        frames: [],
+        scopes: [],
+        stdout,
+        stderr,
+        exitCode: realizedCode,
+        category: diag.category,
+        diagnostic: diag,
+        diagnostics: [diag],
+        error: {
+          message: diag.message,
+          traceback: diag.stackTrace || diag.details || raw,
+          type: diag.errorType,
+          errorType: diag.errorType,
+          phase: diag.phase,
+          category: diag.category,
+          file: diag.file,
+          line: diag.line,
+          column: diag.column,
+          origin: diag.origin,
+          sourceExcerpt: diag.sourceExcerpt,
+          details: diag.details,
+          stackTrace: diag.stackTrace,
+          diagnostic: diag,
+          diagnostics: [diag],
+        },
+        elapsedMs: Date.now() - this.startedAt,
+      });
+    }
+    try { this.cdp?.close(); } catch { /* ignore */ }
+    setTimeout(() => {
+      try { if (this.child && this.child.exitCode === null) this.child.kill('SIGKILL'); } catch { /* ignore */ }
+    }, 400).unref?.();
   }
 
   async command(action, params = {}) {

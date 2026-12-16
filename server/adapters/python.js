@@ -2,9 +2,19 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SessionBase } from './base.js';
+import {
+  attachDiagnostic, makeDiagnostic, DIAGNOSTIC_CATEGORIES,
+} from '../errors.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DRIVER = path.join(__dirname, '..', 'drivers', 'python_driver.py');
+
+function categoryForPython(phase, errorType) {
+  if (phase === 'compile') return DIAGNOSTIC_CATEGORIES.SYNTAX;
+  if (phase === 'resolve') return DIAGNOSTIC_CATEGORIES.INVALID_INPUT;
+  if (phase === 'execution' || errorType === 'TimeoutError') return DIAGNOSTIC_CATEGORIES.TIMEOUT;
+  return DIAGNOSTIC_CATEGORIES.RUNTIME;
+}
 
 export class PythonSession extends SessionBase {
   constructor(cfg) {
@@ -18,6 +28,28 @@ export class PythonSession extends SessionBase {
     this.finishedEmitted = false;
     this.buffer = '';
     this.python = cfg.pythonCommand || process.env.LEETSCOPE_PYTHON || 'python';
+  }
+
+  diagnosticFromEvent(ev) {
+    const err = ev.error || ev;
+    const phase = err.phase || ev.phase || 'runtime';
+    const errorType = err.errorType || err.type || 'PythonError';
+    const category = categoryForPython(phase, errorType);
+    return makeDiagnostic({
+      category,
+      errorType,
+      message: err.message || 'Python execution failed.',
+      file: 'solution.py',
+      line: err.line ?? err.lineno ?? ev.line ?? null,
+      column: err.column ?? null,
+      endLine: err.endLine ?? null,
+      endColumn: err.endColumn ?? null,
+      origin: 'user',
+      sourceExcerpt: err.sourceLine || err.sourceExcerpt || null,
+      details: err.traceback || err.details || null,
+      stackTrace: err.stack || err.traceback || null,
+      phase,
+    });
   }
 
   async start() {
@@ -47,19 +79,43 @@ export class PythonSession extends SessionBase {
       if (this.rawErr.length > 100_000) this.rawErr = this.rawErr.slice(-60_000);
     });
     this.child.on('exit', (code) => this.onExit(code));
-    this.child.on('error', (e) => this.fail(`Could not start Python: ${e.message}`));
+    this.child.on('error', (e) => this.fail(`Could not start Python: ${e.message}`, {
+      code: 'PYTHON_LAUNCH',
+      category: DIAGNOSTIC_CATEGORIES.DEBUGGER,
+      phase: 'start',
+      diagnostic: makeDiagnostic({
+        category: DIAGNOSTIC_CATEGORIES.DEBUGGER,
+        errorType: 'LaunchError',
+        message: `Could not start Python: ${e.message}`,
+        phase: 'start',
+      }),
+    }));
 
+    const mode = this.cfg.executionMode || 'leetcode';
     this.send({
       cmd: 'start',
       code: this.cfg.code,
+      mode,
       method: this.cfg.method,
       args: this.cfg.args || [],
       breakpoints: this.cfg.breakpoints || [],
+      stdin: this.cfg.stdin || '',
+      cliArgs: this.cfg.cliArgs || [],
+      fileName: mode === 'standard' ? 'solution.py' : '<solution>',
     });
 
     const first = await this.nextState(20000);
-    if (first.status === 'error' && first.error?.phase) {
-      throw new Error(first.error.message);
+    if (first.status === 'error') {
+      const payload = first.error || {};
+      const wrapped = attachDiagnostic(new Error(payload.message || 'Python could not start.'), {
+        ...payload,
+        category: payload.category || first.category || this.diagnosticFromEvent(payload).category,
+        diagnostic: payload.diagnostic,
+        diagnostics: payload.diagnostics,
+        phase: payload.phase,
+        line: payload.line ?? first.line,
+      });
+      throw wrapped;
     }
     this.emit(first);
   }
@@ -67,6 +123,7 @@ export class PythonSession extends SessionBase {
   onEvent(ev) {
     if (ev.event === 'ready') return;
     if (ev.event === 'paused') {
+      const stderr = this.accumulateErr(ev.stderr);
       this.state = {
         status: 'paused',
         reason: ev.reason || 'step',
@@ -76,15 +133,39 @@ export class PythonSession extends SessionBase {
         })),
         scopes: ev.scopes || [],
         stdout: this.accumulate(ev.stdout),
+        stderr,
         elapsedMs: ev.elapsedMs || Date.now() - this.startedAt,
       };
-      if (ev.error) this.state.error = ev.error;
+      if (ev.error) {
+        const diag = this.diagnosticFromEvent({ ...ev.error, line: ev.error.line ?? ev.line });
+        this.state.error = {
+          message: ev.error.message || 'Runtime error',
+          traceback: ev.error.traceback || '',
+          type: ev.error.type || ev.error.errorType,
+          errorType: diag.errorType,
+          phase: ev.error.phase || 'runtime',
+          category: diag.category,
+          file: diag.file,
+          line: diag.line,
+          column: diag.column,
+          endLine: diag.endLine,
+          endColumn: diag.endColumn,
+          origin: diag.origin,
+          sourceExcerpt: diag.sourceExcerpt,
+          details: diag.details,
+          diagnostic: diag,
+          diagnostics: [diag],
+        };
+        this.state.diagnostic = diag;
+        this.state.diagnostics = [diag];
+      }
       this.emit(this.state);
       return;
     }
     if (ev.event === 'finished') {
       this.finishedEmitted = true;
       this.result = ev.result;
+      this.exitCode = ev.exitCode ?? 0;
       this.emit({
         status: 'finished',
         reason: 'finished',
@@ -92,31 +173,52 @@ export class PythonSession extends SessionBase {
         frames: [],
         scopes: [],
         stdout: this.accumulate(ev.stdout),
+        stderr: this.accumulateErr(ev.stderr),
+        exitCode: this.exitCode,
         result: ev.result,
         elapsedMs: ev.elapsedMs || Date.now() - this.startedAt,
       });
       return;
     }
     if (ev.event === 'error') {
+      this.finishedEmitted = true;
+      const diag = this.diagnosticFromEvent(ev);
       this.emit({
         status: 'error',
         reason: 'error',
-        line: ev.line ?? null,
+        line: ev.line ?? diag.line ?? null,
         frames: [],
         scopes: [],
         stdout: this.accumulate(ev.stdout),
+        stderr: this.accumulateErr(ev.stderr),
+        exitCode: ev.exitCode ?? null,
+        category: diag.category,
+        diagnostic: diag,
+        diagnostics: [diag],
         error: {
           message: ev.message || 'Runtime error',
           traceback: ev.traceback || '',
           type: ev.errorType,
+          errorType: diag.errorType,
           phase: ev.phase,
+          category: diag.category,
+          file: diag.file,
+          line: diag.line,
+          column: diag.column,
+          endLine: diag.endLine,
+          endColumn: diag.endColumn,
+          origin: diag.origin,
+          sourceExcerpt: diag.sourceExcerpt,
+          details: diag.details,
+          diagnostic: diag,
+          diagnostics: [diag],
         },
         elapsedMs: ev.elapsedMs || Date.now() - this.startedAt,
       });
       return;
     }
     if (ev.event === 'evalResult') {
-      this.emit({ status: 'eval', ok: !!ev.ok, value: ev.value, error: ev.error, stdout: this.stdout });
+      this.emit({ status: 'eval', ok: !!ev.ok, value: ev.value, error: ev.error, stdout: this.stdout, stderr: this.stderr });
       return;
     }
     if (ev.event === 'expanded') {
@@ -127,6 +229,11 @@ export class PythonSession extends SessionBase {
   accumulate(delta) {
     if (delta) this.appendStdout(delta);
     return this.stdout;
+  }
+
+  accumulateErr(delta) {
+    if (delta) this.appendStderr(delta);
+    return this.stderr;
   }
 
   send(obj) {
@@ -174,7 +281,21 @@ export class PythonSession extends SessionBase {
     if (this.disposed || this.finishedEmitted) return;
     this.finishedEmitted = true;
     const err = this.rawErr.trim();
-    this.fail(`Python exited unexpectedly (code ${code}).${err ? ' ' + err.slice(0, 800) : ''}`);
+    const message = `Python exited unexpectedly (code ${code}).${err ? ' ' + err.slice(0, 800) : ''}`;
+    const diagnostic = makeDiagnostic({
+      category: DIAGNOSTIC_CATEGORIES.DEBUGGER,
+      errorType: 'DriverExitError',
+      message,
+      details: err || null,
+      phase: 'driver',
+    });
+    this.fail(message, {
+      code: 'DRIVER_EXITED',
+      category: diagnostic.category,
+      phase: 'driver',
+      diagnostic,
+      diagnostics: [diagnostic],
+    });
   }
 
   async dispose() {

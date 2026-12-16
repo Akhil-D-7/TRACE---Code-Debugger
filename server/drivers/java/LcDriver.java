@@ -14,6 +14,7 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.io.PrintStream;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
@@ -27,6 +28,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
@@ -58,11 +60,20 @@ public final class LcDriver {
     static volatile boolean finished;
     static boolean finishing;
     static Thread outPump;
+    static Thread errPump;
     static boolean lastWasException;
     static int lastStepKind = StepRequest.STEP_OVER;
+    static String executionMode = "leetcode";
+    static String launchClass = "Solution";
+    static String userFileName = "Solution.java";
+    static int importShift = 0;
+    static String stdinData = "";
+    static final List<String> cliArgs = new ArrayList<>();
+    static final Set<String> userClasses = new HashSet<>();
     static final StringBuilder outAll = new StringBuilder();
     static final StringBuilder outPending = new StringBuilder();
     static final StringBuilder errAll = new StringBuilder();
+    static final StringBuilder errPending = new StringBuilder();
     static final Object outLock = new Object();
     static StepRequest stepReq;
     static MethodExitRequest exitReq;
@@ -132,7 +143,34 @@ public final class LcDriver {
     // session setup
     // ------------------------------------------------------------------
     static void start(Map<String, Object> cfg) throws Exception {
+        executionMode = "standard".equals(str(cfg.get("mode"))) ? "standard" : "leetcode";
+        launchClass = str(cfg.get("launchClass"));
         targetMethod = str(cfg.get("method"));
+        userFileName = str(cfg.get("fileName"));
+        if (userFileName == null || userFileName.isBlank()) {
+            userFileName = "standard".equals(executionMode) ? "Main.java" : "Solution.java";
+        }
+        if ("standard".equals(executionMode) && targetMethod == null) targetMethod = "main";
+        if ("leetcode".equals(executionMode) || launchClass == null || launchClass.isBlank()) {
+            launchClass = "Solution";
+        }
+        Object shift = cfg.get("importShift");
+        importShift = shift instanceof Number n ? n.intValue() : 0;
+        stdinData = cfg.get("stdin") == null ? "" : str(cfg.get("stdin"));
+        cliArgs.clear();
+        for (Object a : list(cfg.get("cliArgs"))) cliArgs.add(String.valueOf(a));
+        userClasses.clear();
+        for (Object c : list(cfg.get("userClasses"))) {
+            if (c != null) userClasses.add(String.valueOf(c));
+        }
+        userClasses.add(launchClass);
+        String simpleLaunch = launchClass.contains(".") ? launchClass.substring(launchClass.lastIndexOf('.') + 1) : launchClass;
+        userClasses.add(simpleLaunch);
+        if ("leetcode".equals(executionMode)) {
+            userClasses.clear();
+            userClasses.add("Solution");
+        }
+
         startedAt = System.currentTimeMillis();
         for (Object o : list(cfg.get("breakpoints"))) {
             if (o instanceof Number n) breakpointLines.add(n.intValue());
@@ -142,31 +180,61 @@ public final class LcDriver {
         if (compileError != null) {
             @SuppressWarnings("unchecked")
             Map<String, Object> err = (Map<String, Object>) compileError;
-            emitError("compile", str(err.get("message")), ((Number) err.getOrDefault("line", 0)).intValue(),
-                    str(err.getOrDefault("detail", "")));
+            Map<String, Object> ev = new LinkedHashMap<>();
+            ev.put("event", "error");
+            ev.put("phase", "compile");
+            ev.put("message", str(err.get("message")));
+            ev.put("line", ((Number) err.getOrDefault("line", 0)).intValue());
+            ev.put("traceback", str(err.getOrDefault("detail", "")));
+            ev.put("detail", str(err.getOrDefault("detail", "")));
+            ev.put("file", err.get("file"));
+            ev.put("origin", err.get("origin"));
+            ev.put("diagnostics", err.get("diagnostics"));
+            ev.put("stdout", drainOut());
+            ev.put("stderr", drainErr());
+            ev.put("elapsedMs", System.currentTimeMillis() - startedAt);
+            emit(LcJson.write(ev));
             finished = true;
             return;
         }
-
-        Path input = sessionDir.resolve("input.json");
-        Files.writeString(input, LcJson.write(cfg), StandardCharsets.UTF_8);
 
         int port = freePort();
         javaBin = Path.of(System.getProperty("java.home"), "bin",
                 System.getProperty("os.name").toLowerCase().contains("win") ? "java.exe" : "java").toString();
 
-        ProcessBuilder pb = new ProcessBuilder(
-                javaBin,
-                "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:" + port,
-                "-Dfile.encoding=UTF-8",
-                "-cp", System.getProperty("java.class.path") + File.pathSeparator + classesDir,
-                "LcMain", input.toString());
+        List<String> command = new ArrayList<>();
+        command.add(javaBin);
+        command.add("-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:" + port);
+        command.add("-Dfile.encoding=UTF-8");
+        if ("standard".equals(executionMode)) {
+            command.add("-cp");
+            command.add(classesDir.toString());
+            command.add(launchClass);
+            command.addAll(cliArgs);
+        } else {
+            Path input = sessionDir.resolve("input.json");
+            Files.writeString(input, LcJson.write(cfg), StandardCharsets.UTF_8);
+            command.add("-cp");
+            command.add(System.getProperty("java.class.path") + File.pathSeparator + classesDir);
+            command.add("LcMain");
+            command.add(input.toString());
+        }
+        ProcessBuilder pb = new ProcessBuilder(command);
         pb.directory(sessionDir.toFile());
         pb.redirectErrorStream(false);
         proc = pb.start();
 
+        // Provide stdin for standard programs (or EOF for programs that probe it)
+        // and close the stream so input-reading code sees a real end-of-file.
+        try (OutputStream in = proc.getOutputStream()) {
+            if ("standard".equals(executionMode) && stdinData != null && !stdinData.isEmpty()) {
+                in.write(stdinData.getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (IOException ignored) {
+        }
+
         outPump = startPump(proc.getInputStream(), outAll, outPending);
-        startPump(proc.getErrorStream(), errAll, null);
+        errPump = startPump(proc.getErrorStream(), errAll, errPending);
 
         AttachingConnector connector = Bootstrap.virtualMachineManager().attachingConnectors().stream()
                 .filter(c -> c.name().equals("com.sun.jdi.SocketAttach"))
@@ -192,7 +260,7 @@ public final class LcDriver {
         erm = vm.eventRequestManager();
 
         entryReq = erm.createMethodEntryRequest();
-        entryReq.addClassFilter("Solution");
+        entryReq.addClassFilter("standard".equals(executionMode) ? launchClass : "Solution");
         entryReq.setSuspendPolicy(EventRequest.SUSPEND_EVENT_THREAD);
         entryReq.enable();
 
@@ -201,7 +269,11 @@ public final class LcDriver {
         exr.enable();
 
         classPrepareReq = erm.createClassPrepareRequest();
-        classPrepareReq.addClassFilter("Solution");
+        if ("standard".equals(executionMode)) {
+            for (String c : userClasses) classPrepareReq.addClassFilter(c);
+        } else {
+            classPrepareReq.addClassFilter("Solution");
+        }
         classPrepareReq.setSuspendPolicy(EventRequest.SUSPEND_EVENT_THREAD);
         classPrepareReq.enable();
 
@@ -210,6 +282,23 @@ public final class LcDriver {
         evt.start();
 
         vm.resume();
+    }
+
+    static boolean isUserClass(String type) {
+        if (type == null) return false;
+        if (userClasses.contains(type)) return true;
+        for (String c : userClasses) {
+            if (type.equals(c)) return true;
+            if (c.contains(".") && type.equals(c.substring(c.lastIndexOf('.') + 1))) return true;
+            if (type.startsWith(c + "$")) return true;
+        }
+        if (type.contains(".")) {
+            String simple = type.substring(type.lastIndexOf('.') + 1);
+            for (String c : userClasses) {
+                if (simple.equals(c) || simple.startsWith(c + "$")) return true;
+            }
+        }
+        return "leetcode".equals(executionMode) && "Solution".equals(type);
     }
 
     static Thread startPump(java.io.InputStream in, StringBuilder all, StringBuilder pending) {
@@ -232,11 +321,66 @@ public final class LcDriver {
         return t;
     }
 
-    @SuppressWarnings("unchecked")
+    static boolean isSyntaxDiagnosticCode(String code) {
+        if (code == null) return false;
+        String c = code.toLowerCase();
+        for (String s : List.of(
+                "expected", "not.stmt", "illegal.start", "illegal.char", "unclosed",
+                "premature.eof", "reached.end.of.file", "invalid.meth.decl",
+                "class.not.allowed", "else.without.if", "catch.without.try",
+                "finally.without.try", "orphaned.case", "illegal.esc.char",
+                "illegal.line.end", "malformed", "not.a.statement")) {
+            if (c.contains(s)) return true;
+        }
+        return false;
+    }
+
+    static String readFileCached(Path file, Map<Path, String> cache) {
+        if (cache.containsKey(file)) return cache.get(file);
+        String value = null;
+        try {
+            value = Files.readString(file, StandardCharsets.UTF_8);
+        } catch (Exception ignored) {
+        }
+        cache.put(file, value);
+        return value;
+    }
+
+    static int[] lineColAt(String content, long pos) {
+        if (content == null || pos < 0) return null;
+        int limit = (int) Math.min(pos, content.length());
+        int line = 1;
+        int lineStart = 0;
+        for (int i = 0; i < limit; i++) {
+            if (content.charAt(i) == '\n') {
+                line++;
+                lineStart = i + 1;
+            }
+        }
+        return new int[]{line, limit - lineStart + 1};
+    }
+
+    static String sourceLineFrom(Path file, int line, String origin, Map<Path, String> cache) {
+        if (line <= 0) return null;
+        String content = readFileCached(file, cache);
+        if (content == null) return null;
+        String[] lines = content.split("\\r?\\n", -1);
+        if (line > lines.length) return null;
+        String text = lines[line - 1];
+        if ("user".equals(origin) && line == 1 && importShift > 0 && text.length() >= importShift) {
+            text = text.substring(importShift);
+        }
+        return text.length() > 500 ? text.substring(0, 500) : text;
+    }
+
     static Object compile() throws Exception {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) {
-            return Map.of("message", "A full JDK is required to compile Java (javac was not found).");
+            return Map.of(
+                    "message", "A full JDK is required to compile Java (javac was not found).",
+                    "detail", "",
+                    "line", 0,
+                    "diagnostics", List.of());
         }
         DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
         try (StandardJavaFileManager fm = compiler.getStandardFileManager(diags, null, StandardCharsets.UTF_8)) {
@@ -244,7 +388,10 @@ public final class LcDriver {
             try (var stream = Files.list(sessionDir)) {
                 files = stream.filter(p -> p.toString().endsWith(".java")).map(Path::toFile).collect(Collectors.toList());
             }
-            if (files.isEmpty()) return Map.of("message", "No Java source files were generated.");
+            if (files.isEmpty()) {
+                return Map.of("message", "No Java source files were generated.", "detail", "", "line", 0,
+                        "diagnostics", List.of());
+            }
 
             classesDir = sessionDir.resolve("classes");
             Files.createDirectories(classesDir);
@@ -255,18 +402,86 @@ public final class LcDriver {
             boolean ok = compiler.getTask(null, fm, diags, options, null, units).call();
             if (ok) return null;
 
+            Map<Path, String> cache = new LinkedHashMap<>();
+            List<Map<String, Object>> diagnostics = new ArrayList<>();
             StringBuilder msgs = new StringBuilder();
-            int line = 0;
+            int firstLineNo = 0;
+            String firstFile = null;
+            String firstOrigin = null;
             for (Diagnostic<? extends JavaFileObject> d : diags.getDiagnostics()) {
-                if (d.getKind() == Diagnostic.Kind.ERROR) {
-                    if (line == 0 && d.getLineNumber() > 0) line = (int) d.getLineNumber();
-                    msgs.append(d.getMessage(null)).append('\n');
+                if (d.getKind() != Diagnostic.Kind.ERROR) continue;
+                JavaFileObject src = d.getSource();
+                Path sourcePath = null;
+                String baseName = userFileName;
+                if (src != null && src.getName() != null) {
+                    try {
+                        sourcePath = Path.of(src.getName());
+                        baseName = sourcePath.getFileName().toString();
+                    } catch (Exception ignored) {
+                    }
                 }
+                String origin = userFileName.equals(baseName) ? "user" : "generated";
+                String displayFile = "user".equals(origin) ? userFileName : baseName;
+                String content = sourcePath == null ? null : readFileCached(sourcePath, cache);
+                int line = d.getLineNumber() > 0 ? (int) d.getLineNumber() : 0;
+                long colLong = d.getColumnNumber();
+                int column = colLong > 0 ? (int) colLong : 0;
+                int endLine = line;
+                int endColumn = 0;
+                if (sourcePath != null && d.getEndPosition() != Diagnostic.NOPOS) {
+                    int[] end = lineColAt(content, d.getEndPosition());
+                    if (end != null) {
+                        endLine = end[0];
+                        endColumn = end[1];
+                    }
+                }
+                if (column <= 0 && sourcePath != null && d.getStartPosition() != Diagnostic.NOPOS) {
+                    int[] start = lineColAt(content, d.getStartPosition());
+                    if (start != null) {
+                        line = start[0];
+                        column = start[1];
+                    }
+                }
+                if ("user".equals(origin) && line == 1 && importShift > 0) {
+                    if (column > importShift) column -= importShift;
+                    else column = 0;
+                    if (endLine == 1 && endColumn > importShift) endColumn -= importShift;
+                    else if (endLine == 1) endColumn = 0;
+                }
+                String code = d.getCode();
+                boolean syntax = isSyntaxDiagnosticCode(code);
+                String rawMessage = d.getMessage(null);
+                String message = firstLine(rawMessage);
+                String excerpt = sourcePath == null ? null : sourceLineFrom(sourcePath, line, origin, cache);
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("category", syntax ? "Syntax Error" : "Compilation Error");
+                item.put("errorType", syntax ? "SyntaxError" : "CompilationError");
+                item.put("message", message);
+                item.put("file", displayFile);
+                item.put("line", line > 0 ? line : null);
+                item.put("column", column > 0 ? column : null);
+                item.put("endLine", endLine > 0 ? endLine : null);
+                item.put("endColumn", endColumn > 0 ? endColumn : null);
+                item.put("origin", origin);
+                item.put("sourceExcerpt", excerpt);
+                item.put("code", code);
+                item.put("details", rawMessage);
+                diagnostics.add(item);
+                if (firstLineNo == 0 && line > 0) {
+                    firstLineNo = line;
+                    firstFile = displayFile;
+                    firstOrigin = origin;
+                }
+                msgs.append(rawMessage).append('\n');
             }
-            return Map.of(
-                    "message", firstLine(msgs.toString()),
-                    "detail", msgs.toString(),
-                    "line", line);
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("message", firstLine(msgs.toString()));
+            out.put("detail", msgs.toString());
+            out.put("line", firstLineNo);
+            out.put("file", firstFile);
+            out.put("origin", firstOrigin);
+            out.put("diagnostics", diagnostics);
+            return out;
         }
     }
 
@@ -291,17 +506,20 @@ public final class LcDriver {
                     if (ev instanceof ClassPrepareEvent cpe) {
                         onClassPrepare(cpe);
                     } else if (ev instanceof MethodEntryEvent mee) {
-                        if (targetMethod.equals(mee.method().name())) {
+                        String entryType = mee.method().declaringType().name();
+                        boolean classMatch = "standard".equals(executionMode)
+                                ? entryType.equals(launchClass)
+                                : isUserClass(entryType);
+                        if (targetMethod != null && targetMethod.equals(mee.method().name()) && classMatch) {
                             entryReq.disable();
                             curThread = mee.thread();
                             curFrame = curThread.frame(0);
                             paused = true;
                             report("entry");
                         } else {
-                            // The class filter also matches the constructor and
-                            // every other Solution method. MethodEntry events
-                            // suspend the thread, so a non-target entry must be
-                            // resumed or the debuggee freezes here.
+                            // The class filter also matches constructors and other
+                            // methods. MethodEntry events suspend the thread, so a
+                            // non-target entry must be resumed.
                             try { mee.thread().resume(); } catch (Exception ignored) {}
                         }
                     } else if (ev instanceof BreakpointEvent bpe) {
@@ -345,10 +563,16 @@ public final class LcDriver {
     }
 
     static void applyBreakpoints(ReferenceType rt) {
-        for (BreakpointRequest br : breakpointRequests) {
-            try { erm.deleteEventRequest(br); } catch (Exception ignored) {}
-        }
-        breakpointRequests.clear();
+        breakpointRequests.removeIf(br -> {
+            try {
+                Location loc = br.location();
+                if (loc != null && loc.declaringType().equals(rt)) {
+                    try { erm.deleteEventRequest(br); } catch (Exception ignored) {}
+                    return true;
+                }
+            } catch (Exception ignored) {}
+            return false;
+        });
         for (int line : new HashSet<>(breakpointLines)) {
             try {
                 List<Location> locs = rt.locationsOfLine(line);
@@ -363,18 +587,85 @@ public final class LcDriver {
         }
     }
 
+    static void applyAllBreakpoints() {
+        for (BreakpointRequest br : new ArrayList<>(breakpointRequests)) {
+            try { erm.deleteEventRequest(br); } catch (Exception ignored) {}
+        }
+        breakpointRequests.clear();
+        if (vm == null) return;
+        Set<String> seen = new HashSet<>();
+        List<String> names = new ArrayList<>(userClasses);
+        if (launchClass != null) names.add(launchClass);
+        if ("leetcode".equals(executionMode)) names.add("Solution");
+        for (String name : names) {
+            try {
+                for (ReferenceType rt : vm.classesByName(name)) {
+                    if (seen.add(rt.name())) applyBreakpoints(rt);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    static String simpleName(String type) {
+        if (type == null) return "Exception";
+        int dot = type.lastIndexOf('.');
+        return dot >= 0 ? type.substring(dot + 1) : type;
+    }
+
+    static boolean stackHasUser(ThreadReference thread) {
+        try {
+            for (StackFrame f : thread.frames()) {
+                if (isUserClass(f.location().declaringType().name())) return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    static Location exceptionLocation(ThreadReference thread, Location throwLoc) {
+        if (throwLoc != null && isUserClass(throwLoc.declaringType().name())) return throwLoc;
+        try {
+            for (StackFrame f : thread.frames()) {
+                Location loc = f.location();
+                if (isUserClass(loc.declaringType().name())) return loc;
+            }
+        } catch (Exception ignored) {
+        }
+        return throwLoc;
+    }
+
+    static String stackText(ThreadReference thread) {
+        StringBuilder b = new StringBuilder();
+        try {
+            int n = 0;
+            for (StackFrame f : thread.frames()) {
+                if (n++ >= 30) break;
+                Location loc = f.location();
+                String cls = loc.declaringType().name();
+                String method = loc.method().name();
+                int line = loc.lineNumber();
+                b.append("\tat ").append(cls).append('.').append(method);
+                if (line > 0) b.append("(line ").append(line).append(')');
+                b.append('\n');
+            }
+        } catch (Exception ignored) {
+        }
+        return b.toString();
+    }
+
     static void handleException(ExceptionEvent ee) {
         try {
             Location throwLoc = ee.location();
             Location catchLoc = ee.catchLocation();
             String throwType = throwLoc == null ? "" : throwLoc.declaringType().name();
             String catchType = catchLoc == null ? "" : catchLoc.declaringType().name();
-            boolean inSolution = "Solution".equals(throwType);
-            boolean caughtBySolution = "Solution".equals(catchType);
+            boolean inUser = isUserClass(throwType);
+            boolean caughtByUser = isUserClass(catchType);
             boolean caughtByHarness = "LcMain".equals(catchType);
             // User code that handles its own exception should keep running. If a
             // step is in flight, re-arm it so tracing continues in the handler.
-            if (caughtBySolution) {
+            if (caughtByUser) {
                 try {
                     if (stepReq != null) {
                         try { erm.deleteEventRequest(stepReq); } catch (Exception ignored) {}
@@ -388,7 +679,7 @@ public final class LcDriver {
                 return;
             }
             // Ignore exceptions handled entirely inside the JDK or the debugger.
-            if (!inSolution && !caughtByHarness) {
+            if (!inUser && !caughtByHarness && !stackHasUser(ee.thread())) {
                 try { ee.thread().resume(); } catch (Exception ignored) {}
                 return;
             }
@@ -400,14 +691,28 @@ public final class LcDriver {
             curFrame = curThread.frame(0);
             paused = true;
             lastWasException = true;
-            boolean terminal = !caughtBySolution;
+            boolean terminal = !caughtByUser;
             String message = type + (msg.isEmpty() ? "" : ": " + msg);
-            String errorJson = "{\"message\":" + LcJson.quote(message)
-                    + ",\"type\":" + LcJson.quote(type)
-                    + ",\"terminal\":" + terminal
-                    + ",\"traceback\":" + LcJson.quote(message) + "}";
-            report("exception", errorJson);
-            awaitCommand(true);
+            Location loc = exceptionLocation(curThread, throwLoc);
+            int line = 0;
+            try {
+                if (loc != null) line = Math.max(0, loc.lineNumber());
+            } catch (Exception ignored) {
+            }
+            String stack = stackText(curThread);
+            String traceback = message + (stack.isEmpty() ? "" : "\n" + stack);
+            Map<String, Object> err = new LinkedHashMap<>();
+            err.put("message", message);
+            err.put("type", type);
+            err.put("errorType", simpleName(type));
+            err.put("terminal", terminal);
+            err.put("traceback", traceback);
+            err.put("stack", stack);
+            err.put("line", line);
+            err.put("file", userFileName);
+            err.put("origin", "user");
+            err.put("phase", "runtime");
+            report("exception", LcJson.write(err));
         } catch (Exception e) {
             emitError("debugger", message(e), 0, stackTrace(e));
         }
@@ -438,7 +743,8 @@ public final class LcDriver {
                         .append("\"name\":").append(LcJson.quote(f.location().method().name())).append(',')
                         .append("\"line\":").append(loc.lineNumber()).append(',')
                         .append("\"depth\":").append(i).append(',')
-                        .append("\"user\":").append("Solution".equals(type)).append('}');
+                        .append("\"user\":").append(isUserClass(type)).append(',')
+                        .append("\"class\":").append(LcJson.quote(type)).append('}');
             }
             b.append("],\"scopes\":[");
             b.append("{\"name\":\"Locals\",\"variables\":[");
@@ -459,6 +765,7 @@ public final class LcDriver {
                 b.append("\"error\":").append(errorJson).append(',');
             }
             b.append("\"stdout\":").append(LcJson.quote(drainOut())).append(',');
+            b.append("\"stderr\":").append(LcJson.quote(drainErr())).append(',');
             b.append("\"elapsedMs\":").append(System.currentTimeMillis() - startedAt).append('}');
             emit(b.toString());
         } catch (Exception e) {
@@ -489,7 +796,7 @@ public final class LcDriver {
                             case "out" -> StepRequest.STEP_OUT;
                             default -> StepRequest.STEP_OVER;
                         };
-                        if (kind == StepRequest.STEP_OUT && !hasSolutionCaller()) {
+                        if (kind == StepRequest.STEP_OUT && !hasUserCaller()) {
                             entryReq.disable();
                             curThread.resume();
                             return;
@@ -522,11 +829,7 @@ public final class LcDriver {
                         for (Object o : list(cmd.get("lines"))) {
                             if (o instanceof Number num) breakpointLines.add(num.intValue());
                         }
-                        if (vm != null) {
-                            for (ReferenceType rt : vm.classesByName("Solution")) {
-                                applyBreakpoints(rt);
-                            }
-                        }
+                        if (vm != null) applyAllBreakpoints();
                     }
                     case "dispose" -> {
                         kill();
@@ -544,10 +847,10 @@ public final class LcDriver {
         }
     }
 
-    static boolean hasSolutionCaller() {
+    static boolean hasUserCaller() {
         try {
             if (curThread.frameCount() < 2) return false;
-            return "Solution".equals(curThread.frame(1).location().declaringType().name());
+            return isUserClass(curThread.frame(1).location().declaringType().name());
         } catch (Exception e) {
             return false;
         }
@@ -559,7 +862,12 @@ public final class LcDriver {
             stepReq = null;
         }
         stepReq = erm.createStepRequest(curThread, StepRequest.STEP_LINE, kind);
-        stepReq.addClassFilter("Solution");
+        Set<String> filters = new HashSet<>(userClasses);
+        if (launchClass != null) filters.add(launchClass);
+        if ("leetcode".equals(executionMode) || filters.isEmpty()) filters.add("Solution");
+        for (String f : filters) {
+            try { stepReq.addClassFilter(f); } catch (Exception ignored) {}
+        }
         stepReq.setSuspendPolicy(EventRequest.SUSPEND_EVENT_THREAD);
         stepReq.enable();
         curThread.resume();
@@ -1080,44 +1388,130 @@ public final class LcDriver {
         if (finishing || finished) return;
         finishing = true;
         try {
-            try { if (vm != null) vm.dispose(); } catch (Exception ignored) {}
-            if (outPump != null) {
-                try { outPump.join(1500); } catch (InterruptedException ignored) {}
+            Integer exitCode = null;
+            try {
+                if (proc != null && proc.waitFor(1500, TimeUnit.MILLISECONDS)) {
+                    exitCode = proc.exitValue();
+                }
+            } catch (Exception ignored) {
             }
-            try { if (proc != null) proc.destroy(); } catch (Exception ignored) {}
+            try { if (vm != null) vm.dispose(); } catch (Exception ignored) {}
+            try { if (outPump != null) outPump.join(1500); } catch (InterruptedException ignored) {}
+            try { if (errPump != null) errPump.join(1500); } catch (InterruptedException ignored) {}
+            try { if (proc != null && proc.isAlive()) proc.destroy(); } catch (Exception ignored) {}
 
             String all;
+            String errAllText;
             synchronized (outLock) {
                 all = outAll.toString();
+                errAllText = errAll.toString();
             }
-            int idx = all.lastIndexOf(MARKER);
-            String visible = all;
-            String parsedJson = null;
-            if (idx >= 0) {
-                visible = all.substring(0, idx);
-                int nl = all.indexOf('\n', idx);
-                String line = nl >= 0 ? all.substring(idx + MARKER.length(), nl) : all.substring(idx + MARKER.length());
-                try {
-                    Object parsed = LcJson.parse(line);
-                    if (parsed instanceof Map<?, ?> m) {
-                        Map<String, Object> res = cast(m);
-                        if (Boolean.TRUE.equals(res.get("ok"))) {
-                            parsedJson = LcJson.write(res.get("value"));
-                            emit("{\"event\":\"finished\",\"result\":{\"value\":" + parsedJson
-                                    + ",\"lc\":" + parsedJson + "},\"stdout\":" + LcJson.quote(visible)
-                                    + ",\"elapsedMs\":" + (System.currentTimeMillis() - startedAt) + "}");
-                            return;
+            String pendingOut = drainOut();
+            String pendingErr = drainErr();
+            long elapsed = System.currentTimeMillis() - startedAt;
+
+            if (!"standard".equals(executionMode)) {
+                int idx = all.lastIndexOf(MARKER);
+                String parsedJson = null;
+                boolean markerOk = false;
+                if (idx >= 0) {
+                    int mi = pendingOut.lastIndexOf(MARKER);
+                    if (mi >= 0) pendingOut = pendingOut.substring(0, mi);
+                    int nl = all.indexOf('\n', idx);
+                    String line = nl >= 0 ? all.substring(idx + MARKER.length(), nl) : all.substring(idx + MARKER.length());
+                    try {
+                        Object parsed = LcJson.parse(line);
+                        if (parsed instanceof Map<?, ?> m) {
+                            Map<String, Object> res = cast(m);
+                            if (Boolean.TRUE.equals(res.get("ok"))) {
+                                parsedJson = LcJson.write(res.get("value"));
+                                markerOk = true;
+                                Map<String, Object> ev = new LinkedHashMap<>();
+                                ev.put("event", "finished");
+                                Map<String, Object> result = new LinkedHashMap<>();
+                                result.put("value", res.get("value"));
+                                result.put("lc", res.get("value"));
+                                ev.put("result", result);
+                                ev.put("stdout", pendingOut);
+                                ev.put("stderr", pendingErr);
+                                ev.put("exitCode", 0);
+                                ev.put("elapsedMs", elapsed);
+                                emit(LcJson.write(ev));
+                            } else {
+                                parsedJson = str(res.get("error"));
+                            }
                         }
-                        parsedJson = str(res.get("error"));
+                    } catch (Exception ignored) {
                     }
+                }
+                if (markerOk) return;
+                String err = parsedJson != null ? parsedJson : errAllText.trim();
+                if (err.isEmpty()) err = "The Java program exited without producing a result.";
+                String errorType = "RuntimeException";
+                int colon = err.indexOf(':');
+                if (colon > 0) {
+                    String head = err.substring(0, colon).trim();
+                    if (!head.contains(" ")) {
+                        errorType = simpleName(head);
+                    }
+                }
+                Map<String, Object> ev = new LinkedHashMap<>();
+                ev.put("event", "error");
+                ev.put("phase", "runtime");
+                ev.put("message", firstLine(err));
+                ev.put("errorType", errorType);
+                ev.put("traceback", err);
+                ev.put("stdout", pendingOut);
+                ev.put("stderr", pendingErr);
+                ev.put("exitCode", exitCode);
+                ev.put("file", userFileName);
+                ev.put("origin", "user");
+                ev.put("elapsedMs", elapsed);
+                emit(LcJson.write(ev));
+                return;
+            }
+
+            // Standard Mode: no result marker exists. The JVM's own uncaught
+            // exception text is the only reliable source for a runtime failure.
+            java.util.regex.Matcher uncaught = java.util.regex.Pattern
+                    .compile("(?m)^Exception in thread \"[^\"]+\" ([^:\\r\\n]+)(?:: (.*))?$")
+                    .matcher(errAllText);
+            if ((exitCode == null || exitCode != 0) && uncaught.find()) {
+                String type = uncaught.group(1).trim();
+                String msg = uncaught.group(2) == null ? "" : uncaught.group(2).trim();
+                int line = 0;
+                try {
+                    java.util.regex.Matcher lm = java.util.regex.Pattern
+                            .compile(java.util.regex.Pattern.quote(userFileName) + ":(\\d+)")
+                            .matcher(errAllText);
+                    if (lm.find()) line = Integer.parseInt(lm.group(1));
                 } catch (Exception ignored) {
                 }
+                Map<String, Object> ev = new LinkedHashMap<>();
+                ev.put("event", "error");
+                ev.put("phase", "runtime");
+                ev.put("message", type + (msg.isEmpty() ? "" : ": " + msg));
+                ev.put("errorType", simpleName(type));
+                ev.put("traceback", errAllText);
+                ev.put("stack", errAllText);
+                ev.put("line", line);
+                ev.put("file", userFileName);
+                ev.put("origin", "user");
+                ev.put("stdout", pendingOut);
+                ev.put("stderr", pendingErr);
+                ev.put("exitCode", exitCode);
+                ev.put("elapsedMs", elapsed);
+                emit(LcJson.write(ev));
+                return;
             }
-            String err = parsedJson != null ? parsedJson : errAll.toString().trim();
-            if (err.isEmpty()) err = "The Java program exited without producing a result.";
-            emit("{\"event\":\"error\",\"phase\":\"runtime\",\"message\":" + LcJson.quote(firstLine(err))
-                    + ",\"traceback\":" + LcJson.quote(err) + ",\"stdout\":" + LcJson.quote(visible)
-                    + ",\"elapsedMs\":" + (System.currentTimeMillis() - startedAt) + "}");
+            Map<String, Object> ev = new LinkedHashMap<>();
+            ev.put("event", "finished");
+            ev.put("result", null);
+            ev.put("stdout", pendingOut);
+            ev.put("stderr", pendingErr);
+            ev.put("exitCode", exitCode == null ? 0 : exitCode);
+            ev.put("elapsedMs", elapsed);
+            emit(LcJson.write(ev));
         } finally {
             finished = true;
         }
@@ -1137,18 +1531,33 @@ public final class LcDriver {
     }
 
     static void emitError(String phase, String message, int line, String detail) {
-        emit("{\"event\":\"error\",\"phase\":" + LcJson.quote(phase)
-                + ",\"message\":" + LcJson.quote(message)
-                + ",\"line\":" + line
-                + ",\"traceback\":" + LcJson.quote(detail == null ? message : detail)
-                + ",\"stdout\":" + LcJson.quote(drainOut())
-                + ",\"elapsedMs\":" + (System.currentTimeMillis() - startedAt) + "}");
+        Map<String, Object> ev = new LinkedHashMap<>();
+        ev.put("event", "error");
+        ev.put("phase", phase);
+        ev.put("message", message);
+        ev.put("errorType", "Java" + (phase == null ? "Error" : Character.toUpperCase(phase.charAt(0)) + phase.substring(1) + "Error"));
+        ev.put("line", line);
+        ev.put("traceback", detail == null ? message : detail);
+        ev.put("file", userFileName);
+        ev.put("origin", "user");
+        ev.put("stdout", drainOut());
+        ev.put("stderr", drainErr());
+        ev.put("elapsedMs", System.currentTimeMillis() - startedAt);
+        emit(LcJson.write(ev));
     }
 
     static String drainOut() {
         synchronized (outLock) {
             String s = outPending.toString();
             outPending.setLength(0);
+            return s;
+        }
+    }
+
+    static String drainErr() {
+        synchronized (outLock) {
+            String s = errPending.toString();
+            errPending.setLength(0);
             return s;
         }
     }

@@ -5,6 +5,8 @@
  * each user action, so the protocol is request/response even though the
  * underlying debugger is asynchronous.
  */
+import { timeoutError } from '../errors.js';
+
 export class SessionBase {
   constructor(cfg = {}) {
     this.cfg = cfg;
@@ -13,6 +15,8 @@ export class SessionBase {
     this.closed = false;
     this.disposed = false;
     this.stdout = '';
+    this.stderr = '';
+    this.exitCode = null;
     this.startedAt = Date.now();
     this.lastActivity = Date.now();
     // Execution time only: the clock runs while a command is in flight and
@@ -61,7 +65,9 @@ export class SessionBase {
       waiter.timer = setTimeout(() => {
         const i = this.waiters.indexOf(waiter);
         if (i >= 0) this.waiters.splice(i, 1);
-        reject(new Error('Debugger did not respond in time. The program may be stuck in a long-running loop.'));
+        reject(timeoutError('Debugger did not respond in time. The program may be stuck in a long-running loop.', {
+          phase: 'execution',
+        }));
       }, timeoutMs);
       this.waiters.push(waiter);
     });
@@ -76,6 +82,8 @@ export class SessionBase {
       frames: [],
       scopes: [],
       stdout: this.stdout,
+      stderr: this.stderr,
+      exitCode: this.exitCode,
       error: { message, ...extra },
       elapsedMs: this.activeElapsed(),
     });
@@ -85,6 +93,12 @@ export class SessionBase {
     if (!text) return;
     this.stdout += text;
     if (this.stdout.length > 400_000) this.stdout = this.stdout.slice(-300_000);
+  }
+
+  appendStderr(text) {
+    if (!text) return;
+    this.stderr += text;
+    if (this.stderr.length > 400_000) this.stderr = this.stderr.slice(-300_000);
   }
 
   async command() {

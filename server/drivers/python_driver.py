@@ -68,6 +68,36 @@ def format_user_exception(exc_type, exc_value, exc_tb):
     return "".join(parts)[-8000:]
 
 
+def exception_location(exc_tb):
+    """Return the deepest user frame location without inventing missing data."""
+    try:
+        frames = [f for f in tb_mod.extract_tb(exc_tb) if f.filename == USER_FILE]
+    except Exception:
+        frames = []
+    if not frames:
+        return {"line": None, "column": None, "endLine": None, "endColumn": None}
+    last = frames[-1]
+    colno = getattr(last, "colno", None)
+    end_colno = getattr(last, "end_colno", None)
+    # Python colno is 0-based; convert to 1-based columns for UI/editor use.
+    column = colno + 1 if isinstance(colno, int) else None
+    end_column = end_colno + 1 if isinstance(end_colno, int) else None
+    return {
+        "line": last.lineno,
+        "column": column,
+        "endLine": last.lineno,
+        "endColumn": end_column,
+    }
+
+
+def user_stack_text(exc_tb):
+    try:
+        frames = [f for f in tb_mod.extract_tb(exc_tb) if f.filename == USER_FILE]
+    except Exception:
+        frames = []
+    return "".join(tb_mod.format_list(frames))
+
+
 # ---------------------------------------------------------------------------
 # stdout capture
 # ---------------------------------------------------------------------------
@@ -99,6 +129,7 @@ class Tee(io.TextIOBase):
 
 
 STDOUT = Tee()
+STDERR = Tee()
 
 
 # ---------------------------------------------------------------------------
@@ -488,6 +519,12 @@ class Debugger:
         self.fn = None
         self.call_args = []
         self.ns = {}
+        self.standard_mode = False
+        self.script_code = None
+        self.script_ns = {}
+        self.stdin_data = ""
+        self.argv = []
+        self.source_lines = []
 
     @staticmethod
     def depth_of(frame):
@@ -511,9 +548,13 @@ class Debugger:
             emit({
                 "event": "error",
                 "message": "Execution limit reached (possible infinite loop).",
+                "errorType": "TimeoutError",
                 "line": frame.f_lineno,
+                "sourceLine": self.source_line(frame.f_lineno),
                 "traceback": "Stopped after 6,000,000 traced operations.",
+                "phase": "execution",
                 "stdout": STDOUT.drain(),
+                "stderr": STDERR.drain(),
             })
             self.aborted = True
             raise DebugAbort()
@@ -527,10 +568,18 @@ class Debugger:
                 self.exception_seen.add(key)
                 self.exception_active = True
                 trace_text = format_user_exception(exc_type, exc_value, exc_tb)
+                loc = exception_location(exc_tb)
                 self.pause(frame, depth, "exception", {
                     "message": f"{exc_type.__name__}: {exc_value}",
                     "type": exc_type.__name__,
+                    "errorType": exc_type.__name__,
                     "traceback": trace_text,
+                    "phase": "runtime",
+                    "line": loc["line"],
+                    "column": loc["column"],
+                    "endLine": loc["endLine"],
+                    "endColumn": loc["endColumn"],
+                    "sourceLine": self.source_line(loc["line"]),
                 })
             else:
                 self.exception_active = True
@@ -548,10 +597,18 @@ class Debugger:
                 reason = "breakpoint" if self.mode == "run" else "step"
                 self.pause(frame, depth, reason)
         elif event == "return":
-            if frame is self.entry_frame and not self.exception_active:
+            if not self.standard_mode and frame is self.entry_frame and not self.exception_active:
                 self.finish(arg)
 
         return self.tracer
+
+    def source_line(self, line):
+        try:
+            if line and 1 <= line <= len(self.source_lines):
+                return self.source_lines[line - 1].strip()[:500]
+        except Exception:
+            pass
+        return None
 
     def should_stop(self, frame, depth):
         mode = self.mode
@@ -630,6 +687,7 @@ class Debugger:
             "frames": frames,
             "scopes": self.scopes_for(frame),
             "stdout": STDOUT.drain(),
+            "stderr": STDERR.drain(),
             "elapsedMs": int((time.time() - self.start_ts) * 1000),
         }
         if error:
@@ -696,6 +754,8 @@ class Debugger:
             "event": "finished",
             "result": {"value": describe(value, "return"), "lc": to_lc(value)},
             "stdout": STDOUT.drain(),
+            "stderr": STDERR.drain(),
+            "exitCode": 0,
             "elapsedMs": int((time.time() - self.start_ts) * 1000),
         })
         raise DebugAbort()
@@ -705,6 +765,55 @@ class Debugger:
         code = cfg.get("code", "")
         method_name = cfg.get("method") or None
         arg_specs = cfg.get("args") or []
+        self.source_lines = code.splitlines()
+        self.breakpoints = set(int(x) for x in (cfg.get("breakpoints") or []))
+
+        if cfg.get("mode") == "standard":
+            self.standard_mode = True
+            try:
+                compiled = compile(code, USER_FILE, "exec")
+            except SyntaxError as e:
+                emit({
+                    "event": "error",
+                    "message": f"{type(e).__name__}: {e.msg}",
+                    "errorType": type(e).__name__,
+                    "line": e.lineno or 1,
+                    "column": e.offset,
+                    "endLine": getattr(e, "end_lineno", None) or e.lineno or 1,
+                    "endColumn": getattr(e, "end_offset", None),
+                    "sourceLine": (e.text or "").strip()[:500],
+                    "traceback": tb_mod.format_exception_only(type(e), e)[-1].strip(),
+                    "phase": "compile",
+                    "stdout": STDOUT.drain(),
+                    "stderr": STDERR.drain(),
+                })
+                return False
+            except Exception as e:
+                loc = exception_location(e.__traceback__)
+                emit({
+                    "event": "error",
+                    "message": f"{type(e).__name__}: {e}",
+                    "errorType": type(e).__name__,
+                    "line": loc["line"] or 1,
+                    "column": loc["column"],
+                    "traceback": tb_mod.format_exc()[-6000:],
+                    "phase": "compile",
+                    "stdout": STDOUT.drain(),
+                })
+                return False
+            self.script_code = compiled
+            self.script_ns = {
+                "__name__": "__main__",
+                "__builtins__": __builtins__,
+                "__file__": cfg.get("fileName") or "solution.py",
+                "__package__": None,
+                "__spec__": None,
+            }
+            self.target_code = compiled
+            self.start_ts = time.time()
+            self.stdin_data = cfg.get("stdin") or ""
+            self.argv = [cfg.get("fileName") or "solution.py"] + [str(x) for x in (cfg.get("cliArgs") or [])]
+            return True
 
         ns = {"__name__": "__solution__", "__builtins__": __builtins__}
         try:
@@ -713,20 +822,30 @@ class Debugger:
         except SyntaxError as e:
             emit({
                 "event": "error",
-                "message": f"SyntaxError: {e.msg}",
-                "errorType": "SyntaxError",
+                "message": f"{type(e).__name__}: {e.msg}",
+                "errorType": type(e).__name__,
                 "line": e.lineno or 1,
+                "column": e.offset,
+                "endLine": getattr(e, "end_lineno", None) or e.lineno or 1,
+                "endColumn": getattr(e, "end_offset", None),
+                "sourceLine": (e.text or "").strip()[:500],
                 "traceback": f'  File "{USER_FILE}", line {e.lineno}\n    {e.text or ""}',
                 "phase": "compile",
                 "stdout": STDOUT.drain(),
             })
             return False
         except Exception as e:
+            loc = exception_location(e.__traceback__)
             emit({
                 "event": "error",
                 "message": f"{type(e).__name__}: {e}",
-                "line": 1,
-                "traceback": tb_mod.format_exc()[-6000:],
+                "errorType": type(e).__name__,
+                "line": loc["line"] or 1,
+                "column": loc["column"],
+                "endLine": loc["endLine"],
+                "endColumn": loc["endColumn"],
+                "sourceLine": self.source_line(loc["line"]),
+                "traceback": format_user_exception(type(e), e, e.__traceback__) or tb_mod.format_exc()[-6000:],
                 "phase": "load",
                 "stdout": STDOUT.drain(),
             })
@@ -738,12 +857,17 @@ class Debugger:
             try:
                 receiver = ns["Solution"]()
             except Exception as e:
+                loc = exception_location(e.__traceback__)
                 emit({
                     "event": "error",
                     "message": f"Solution() could not be constructed: {type(e).__name__}: {e}",
-                    "line": 1,
-                    "traceback": tb_mod.format_exc()[-4000:],
+                    "errorType": type(e).__name__,
+                    "line": loc["line"] or 1,
+                    "column": loc["column"],
+                    "sourceLine": self.source_line(loc["line"]),
+                    "traceback": format_user_exception(type(e), e, e.__traceback__) or tb_mod.format_exc()[-4000:],
                     "phase": "construct",
+                    "stdout": STDOUT.drain(),
                 })
                 return False
             if method_name:
@@ -766,6 +890,7 @@ class Debugger:
                 "event": "error",
                 "message": "Could not find a function or Solution method to debug. "
                            "Make sure the code defines `class Solution` with a method.",
+                "errorType": "EntryPointError",
                 "line": 1,
                 "phase": "resolve",
                 "stdout": STDOUT.drain(),
@@ -799,13 +924,13 @@ class Debugger:
         self.ns = ns
         self.target_code = getattr(fn, "__code__", None)
         self.start_ts = time.time()
-        self.breakpoints = set(int(x) for x in (cfg.get("breakpoints") or []))
 
         if self.target_code is None:
             emit({
                 "event": "error",
                 "message": "The selected entry point has no Python bytecode to trace "
                            "(builtins / partials are not supported).",
+                "errorType": "EntryPointError",
                 "line": 1,
                 "phase": "resolve",
             })
@@ -817,9 +942,63 @@ class Debugger:
         if not self.prepare(cfg):
             return
 
-        old_out, old_err = sys.stdout, sys.stderr
+        old_out, old_err, old_in = sys.stdout, sys.stderr, sys.stdin
         sys.stdout = STDOUT
-        sys.stderr = STDOUT
+        sys.stderr = STDERR
+
+        def standard_worker():
+            exit_code = 0
+            sys.stdin = io.StringIO(self.stdin_data)
+            sys.argv = list(self.argv)
+            try:
+                self.mode = "entry"
+                sys.settrace(self.tracer)
+                try:
+                    try:
+                        exec(self.script_code, self.script_ns)
+                    except SystemExit as e:
+                        if e.code is None:
+                            exit_code = 0
+                        elif isinstance(e.code, int):
+                            exit_code = e.code
+                        else:
+                            exit_code = 1
+                            STDERR.write(str(e.code) + "\n")
+                    if not self.finished and not self.aborted:
+                        self.finished = True
+                        emit({
+                            "event": "finished",
+                            "result": None,
+                            "stdout": STDOUT.drain(),
+                            "stderr": STDERR.drain(),
+                            "exitCode": exit_code,
+                            "elapsedMs": int((time.time() - self.start_ts) * 1000),
+                        })
+                finally:
+                    sys.settrace(None)
+            except DebugAbort:
+                pass
+            except BaseException as e:
+                if not self.finished and not self.aborted:
+                    self.finished = True
+                    loc = exception_location(e.__traceback__)
+                    emit({
+                        "event": "error",
+                        "message": f"{type(e).__name__}: {e}",
+                        "errorType": type(e).__name__,
+                        "line": loc["line"],
+                        "column": loc["column"],
+                        "endLine": loc["endLine"],
+                        "endColumn": loc["endColumn"],
+                        "sourceLine": self.source_line(loc["line"]),
+                        "traceback": format_user_exception(type(e), e, e.__traceback__),
+                        "phase": "runtime",
+                        "stdout": STDOUT.drain(),
+                        "stderr": STDERR.drain(),
+                        "exitCode": 1,
+                    })
+            finally:
+                sys.stdout, sys.stderr, sys.stdin = old_out, old_err, old_in
 
         def worker():
             try:
@@ -835,21 +1014,23 @@ class Debugger:
                 pass
             except BaseException as e:
                 if not self.finished:
-                    line = None
-                    try:
-                        line = tb_mod.extract_tb(e.__traceback__)[-1].lineno
-                    except Exception:
-                        pass
+                    self.finished = True
+                    loc = exception_location(e.__traceback__)
                     emit({
                         "event": "error",
                         "message": f"{type(e).__name__}: {e}",
                         "errorType": type(e).__name__,
-                        "line": line,
+                        "line": loc["line"],
+                        "column": loc["column"],
+                        "sourceLine": self.source_line(loc["line"]),
                         "traceback": format_user_exception(type(e), e, e.__traceback__),
+                        "phase": "runtime",
                         "stdout": STDOUT.drain(),
+                        "stderr": STDERR.drain(),
                     })
 
-        threading.Thread(target=worker, daemon=True, name="leetscope-worker").start()
+        target = standard_worker if self.standard_mode else worker
+        threading.Thread(target=target, daemon=True, name="leetscope-worker").start()
 
 
 def main():

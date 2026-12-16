@@ -10,33 +10,43 @@ result comes from a language runtime, never from a simulation.
 
 ```
 ┌──────────────────────────── Browser ────────────────────────────┐
-│ web/index.html + app.js + styles.css                             │
-│  • Problem panel (metadata, examples, hints)                     │
-│  • Code editor (highlight overlay + textarea, breakpoints)       │
-│  • Test-case manager (official / custom)                         │
-│  • Trace timeline (recorded snapshots, time travel)              │
-│  • Inspector (Variables / Watch / Call Stack / Output)           │
+│ web/index.html + app.js + store.js + styles.css                  │
+│  • Toolbar (brand, language, mode, Run/Submit/Debug, transport)  │
+│  • Left pane: highlighted textarea editor + test-case controls   │
+│  • Right pane: debugging board (scopes, stack, output, results,  │
+│    structured diagnostics, local Submit report)                  │
+│  • Complete Light/Dark semantic token themes + prepaint script   │
 └───────────────────────────────┬──────────────────────────────────┘
                                 │ JSON over localhost HTTP
 ┌───────────────────────────────▼──────────────────────────────────┐
 │ server/index.js                                                  │
-│  GET  /api/bootstrap      languages, runtimes, examples          │
-│  POST /api/methods        method scan for the editor             │
-│  GET  /api/problem        slug/url → problem metadata + examples │
-│  POST /api/sessions       start a real debug session             │
+│  GET  /api/bootstrap             languages, runtimes, examples   │
+│  POST /api/methods               method scan for the editor      │
+│  GET  /api/problem               slug/url → problem metadata     │
+│  POST /api/testcases/suggest     conservative GET TEST CASES     │
+│  POST /api/testcases/generate    deterministic edge-case gen     │
+│  POST /api/sessions              start a real debug session      │
 │  POST /api/sessions/:id/action                                    │
 │        step | resume | setBreakpoints | expand | eval | trace     │
-│  DELETE /api/sessions/:id  dispose                                │
+│  DELETE /api/sessions/:id        dispose                         │
 └───────┬──────────────────┬───────────────────┬───────────────────┘
         │                  │                   │
   PythonSession       JsSession            JavaSession
-  settrace driver     Node inspector       JDI driver + LcMain
+  settrace driver     Node inspector       JDI driver + driver
   (child process)     (child + CDP)        (JVM + JDWP socket)
 ```
 
+Supporting server modules: `server/execution.js` resolves execution mode
+(`leetcode`/`standard`), entry methods, signatures, and wrapper metadata;
+`server/analyzer.js` implements conservative test-case suggestions;
+`server/errors.js` normalizes the seven diagnostic categories, keeps the original
+compiler/runtime message/details, and maps diagnostic envelopes to HTTP status
+codes.
+
 ## Unified state model
 
-Every adapter emits the same paused/finished/error shape:
+Both execution modes emit the same paused/finished/error shape from every
+adapter:
 
 ```ts
 interface DebugState {
@@ -46,14 +56,65 @@ interface DebugState {
   frames: { id: string; name: string; line: number; depth: number; user?: boolean }[];
   scopes: { name: string; variables: Variable[] }[];
   stdout: string;
+  stderr?: string;
+  exitCode?: number | null;
   result?: { value: unknown; lc?: unknown };
-  error?: { message: string; traceback?: string; phase?: string };
+  error?: {
+    message: string;
+    traceback?: string;
+    phase?: string;
+    category?: string;
+    diagnostic?: Diagnostic;
+  };
+  diagnostics?: Diagnostic[];
   elapsedMs: number;
 }
 ```
 
+Diagnostic categories are exactly: `Syntax Error`, `Compilation Error`,
+`Runtime Error`, `Wrong Answer`, `Invalid Input`, `Execution Timeout`, and
+`Internal Debugger Error`. Diagnostics carry available type/name, message, file,
+line/column/range, origin (`user` or generated wrapper), source excerpt,
+technical details, and stack trace; absent fields are represented as absent
+rather than invented. `stderr` and `exitCode` are optional Standard Mode fields.
 `elapsedMs` is execution-only time. `SessionBase` runs a clock only while a
 command is in flight (`beginActive`/`endActive`), so pauses never inflate it.
+
+## Execution modes
+
+- **LeetCode Mode** resolves a `Solution` method (Java/Python) or top-level
+  function (JavaScript/TypeScript), synthesizes the real wrapper/driver input,
+  and runs the selected test case. Standard Mode runs complete programs through
+  actual entry points: conventional Java `main`, Python top-level or guarded
+  `__main__` scripts, and direct JavaScript/TypeScript scripts. Standard input,
+  CLI arguments, stdout, stderr, and exit code are passed through/returned.
+- **Run**, **Debug**, and **Submit** share the same session API and snapshots:
+  Run auto-resumes to terminal, Debug pauses at the real entry and enables
+  stepping/history, and Submit (LeetCode Mode only) executes every visible test
+  case in isolated sessions and renders a local report. Submit never uploads to
+  LeetCode, never asserts hidden tests, and marks blank expected outputs as not
+  compared. Standard Mode hides Submit.
+- **GET TEST CASES** calls `/api/testcases/suggest`; it only generates examples
+  from confidently known parameter types (or a no-input Standard program). It
+  never guesses unannotated Python/JavaScript inputs or unknown stdin/args and
+  always creates `generated` cases with blank expected outputs, separate from
+  public problem examples.
+
+## Frontend state and themes
+
+`web/store.js` owns the central reducer store and generation/token guards so
+editor state, session state, trace history, diagnostics, test cases, theme, and
+the board cannot display conflicting snapshots. Each mode keeps an independent
+test-case set while sharing the execution snapshot shape. Editor diagnostics
+render gutter markers and an active highlight with measured monospace metrics;
+diagnostic navigation and arrow-key Previous/Next both dispatch the same
+underlying stepping actions, with arrows ignored in editor/input/select/textarea
+contexts.
+
+`web/styles.css` uses shared semantic tokens for complete Light and Dark themes.
+`web/index.html` applies the persisted theme before first paint; toggling adds a
+short semantic-color transition (~220–260 ms) that collapses under
+`prefers-reduced-motion` without layout shift.
 
 ## Trace / time travel
 

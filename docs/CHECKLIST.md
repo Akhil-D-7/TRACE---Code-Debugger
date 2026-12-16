@@ -94,7 +94,7 @@ Living document. Update after every milestone. `[x]` verified, `[~]` partial,
 ## M9 — TRACE V1 two-pane shell (complete)
 - [x] Remove problem, inspector, dashboard, and timeline surfaces from V1.
 - [x] Exactly two panes at approximately 50/50: code editor and execution board.
-- [x] Toolbar: Run, Previous, Next, Stop, language, entry method, status, step count.
+- [x] Toolbar: Run, Previous, Next, Stop, language, entry method, status, step count. (Entry Method dropdown later removed from the UI in M13.)
 - [x] Compact test-case create/edit/delete/select workflow; only the selected case runs.
 - [x] Editing mode and read-only debugging mode with explicit **Edit Code** transition.
 - [x] Edit Code disposes the session, clears history, restores editing, and requires a fresh Run.
@@ -162,6 +162,78 @@ Living document. Update after every milestone. `[x]` verified, `[~]` partial,
 - [x] Verify at 1366×768, 1920×1080, and 1000×700 with no page, toolbar, board,
       or comparison overflow.
 
+## M13 — Phase 4 LeetCode workspace, Standard Mode, diagnostics, themes, benchmarks (complete)
+- [x] Add mode-aware execution architecture shared by **LeetCode Mode** and
+      **Standard Mode** with compatible `DebugState` snapshots.
+- [x] Keep `Solution` method execution for Java/Python and function execution
+      for JavaScript/TypeScript in LeetCode Mode; preserve existing test-case
+      behavior.
+- [x] Run complete programs in Standard Mode: Java conventional `main`
+      (`String[] args` / `String args[]`), Python top-level/guarded `__main__`,
+      and direct JavaScript/TypeScript scripts.
+- [x] Support Standard Mode stdin, CLI arguments, stdout, stderr, and exit
+      codes; nonzero exit without uncaught exception stays a finished result with
+      `exitCode`.
+- [x] Redesign the workspace toward LeetCode's visual language while preserving
+      TRACE's visual-debugging identity, two panes, custom textarea editor,
+      heuristic tokenizer, and draggable/resizable divider.
+- [x] Toolbar includes TRACE branding, language, execution mode, Run, Submit
+      (LeetCode Mode only), Debug, Previous, Next, Stop, and theme toggle without
+      overflow; remove redundant Entry Method dropdown from the UI while keeping
+      internal method resolution.
+- [x] Run = selected case to completion; Debug = pause at real entry and enable
+      stepping/history; Submit = local evaluation of all visible LeetCode-mode
+      test cases, explicitly not sent to LeetCode and not hidden tests; Standard
+      Mode hides Submit.
+- [x] Complete Light and Dark themes across the whole workspace with shared
+      semantic tokens, sun/moon toggle, prepaint before first paint, persisted
+      preference, ~220–260 ms smooth transition, no layout shift, and
+      `prefers-reduced-motion` support.
+- [x] Add structured diagnostics with exact categories: **Syntax Error**,
+      **Compilation Error**, **Runtime Error**, **Wrong Answer**,
+      **Invalid Input**, **Execution Timeout**, and **Internal Debugger Error**.
+- [x] Diagnostics show available category, type/name, message, file,
+      line/column/range, source location/excerpt, technical details, and stack
+      trace; wrong answers remain separate and missing fields are never
+      fabricated.
+- [x] Editor gutter markers, line/column/range highlight, multi-error
+      Next/Previous navigation, user code preservation, and honest
+      generated-wrapper location labeling.
+- [x] `GET TEST CASES` analyzes code/signature/types conservatively, appends
+      editable `generated` examples with blank expected outputs separate from
+      public examples, supports edit/add/delete/restore, shows actual
+      output/status after execution, and refuses to guess unannotated
+      Python/JavaScript inputs or unknown Standard stdin/args.
+- [x] Plain Left/Right arrows invoke the same Previous/Next actions only while
+      debugging is active and available; never intercepted in
+      editor/inputs/selects/textareas; boundaries respected; no duplicate
+      listeners or unrelated shortcuts.
+- [x] Central `web/store.js` reducer store with generation/token guards keeps
+      editor, engine, test cases, diagnostics, theme, and board state coherent.
+- [x] Full-workspace visual debugging board renders variables, objects, arrays,
+      execution state, stdout/stderr, results, diagnostics, and local Submit
+      report.
+- [x] Extend backend regression suite (`tools/test.mjs`) with structured
+      diagnostics, Standard Mode execution across engines, and testcase
+      suggestion coverage — `npm.cmd test` reports `ALL TESTS OK`.
+- [x] Rewrite headless-Chrome UI regression (`tools/ui-test.mjs`) with 108
+      checks across toolbar/themes, editor metrics/editing/splitter/responsive
+      layouts, test-case CRUD and generated cases, LeetCode Run/Wrong Answer/
+      Debug/arrows/Stop/history, all diagnostic categories and navigation,
+      Standard Mode, local Submit, and reload persistence — `ALL UI TESTS OK`.
+- [x] Add repeatable measured benchmark suite (`tools/benchmark.mjs`,
+      `npm run benchmark`) covering startup, Java/Python/JS/TS API and UI
+      execution including LeetCode Java, histories, large data, theme switching,
+      resizing, editor content, error navigation, and repeated lifecycle
+      operations.
+- [x] Capture measured results and methodology in
+      [docs/BENCHMARKS.md](BENCHMARKS.md) and
+      [docs/benchmarks/latest.json](benchmarks/latest.json) without claiming
+      unmeasured performance improvements.
+- [x] Update `README.md`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`, and this
+      checklist; scripts, tests, and docs remain green after the Phase 4
+      changes.
+
 ## Known limitations (current)
 - Live LeetCode page fetches can be blocked by Cloudflare (HTTP 403). Built-in
   problem data, pasted statements, and the browser extension are the fallbacks.
@@ -188,17 +260,30 @@ Living document. Update after every milestone. `[x]` verified, `[~]` partial,
   both, the exception band cannot be positioned.
 - Wrong-answer comparison is intentionally text-based after whitespace removal.
   It does not perform deep semantic or type-aware LeetCode judging.
-- Python and Java start/compile failures flatten the compile phase, source line,
-  and traceback into a single message in the current session API. The UI shows
-  the available message and explicitly states when a source line is unavailable.
-- A JavaScript/TypeScript syntax error surfaces from the engine as a startup
-  timeout before the selected method is reached. TRACE labels this **Could Not
-  Start** and cannot distinguish syntax from an unreachable entry point; it does
-  not claim a compilation verdict or a program timeout.
-- The authenticated LeetCode Run/Submit result panel could not be inspected
-  without an account. Phase 3 used the public workspace's computed styles and
-  LeetCode's support documentation; TRACE's report layout is an adapted original.
+- **Local Submit:** Submit is only available in LeetCode Mode and performs local
+  evaluation of visible test cases; it is not an official LeetCode submission
+  and never claims hidden tests. Cases with blank expected output are reported
+  as not compared.
+- **TypeScript diagnostics:** Node's existing type stripping produces syntax and
+  runtime diagnostics only; full TypeScript type checking is unavailable without
+  adding a compiler dependency.
+- **Generated test cases:** `GET TEST CASES` only generates suggestions from
+  confidently known types/annotations/shapes; unannotated Python/JavaScript
+  parameters and unknown Standard Mode stdin/arguments produce an explanation
+  instead of guessed inputs. Expected outputs always start blank.
+- **Diagnostic locations:** Some compiler/runtime messages do not report a line,
+  column, file, or user-mappable location (for example generated wrappers or
+  certain startup failures). The UI shows only what the runtime provided and
+  explicitly labels missing or generated-wrapper locations.
+- The authenticated LeetCode workspace Run/Submit panels could not be inspected
+  without login. TRACE's layout is an adapted original based on public workspace
+  observations and LeetCode support documentation, not a copy of proprietary
+  authenticated UI.
 - The real engine timeout path was exercised with a blocking Python program and
   the server's ~20-second deadline. Automated UI coverage simulates the transport
   abort so the suite stays fast; both paths use the same client classification.
+- **Benchmarks:** Results in [BENCHMARKS.md](BENCHMARKS.md) are single-machine
+  wall-clock measurements from one saved run. They are repeatable evidence, not
+  a guarantee of performance on other hardware or a claimed improvement over an
+  unmeasured baseline.
 - The app is a local single-user tool; it is not hardened as a public server.

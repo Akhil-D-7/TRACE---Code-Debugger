@@ -2,6 +2,86 @@
 
 Newest first. Each entry records context, decision, and consequences.
 
+## D-018 — Local Submit only in LeetCode Mode
+- **Context:** LeetCode Mode needs a Submit affordance, but TRACE is local and
+  must not claim official judging or hidden tests.
+- **Decision:** Show Submit only in LeetCode Mode and evaluate all visible test
+  cases locally in isolated sessions. Label the report explicitly as local
+  evaluation not sent to LeetCode; blank expected outputs are not compared.
+- **Consequences:** Standard Mode hides Submit. Local Submit is a convenience
+  over visible inputs, not LeetCode parity.
+
+## D-017 — Conservative `GET TEST CASES`
+- **Context:** Generated examples must not fabricate inputs, expected outputs, or
+  hidden test knowledge.
+- **Decision:** Generate only from confidently known types/annotations/shapes,
+  append non-duplicate `generated` cases with blank expected outputs, and keep
+  public problem examples separate. Unannotated Python/JavaScript parameters or
+  Standard stdin/args without a known format produce an explicit explanation.
+- **Consequences:** Some useful helper flows show fewer suggestions, but every
+  suggested input is defensible and editable; actual output/status is recorded
+  only after a real run.
+
+## D-016 — Exact diagnostic categories and honest locations
+- **Context:** Raw compiler/runtime failures were previously flattened or
+  misclassified.
+- **Decision:** Normalize diagnostics to `Syntax Error`, `Compilation Error`,
+  `Runtime Error`, `Wrong Answer`, `Invalid Input`, `Execution Timeout`, and
+  `Internal Debugger Error`; preserve category, type/name, message, file,
+  line/column/range when available, source excerpt, details, stack trace, and
+  `user` vs generated-wrapper origin. Never fabricate missing fields.
+- **Consequences:** Wrong Answer remains separate from runtime errors; generated
+  wrapper locations are labeled honestly; editor gutter markers/highlights only
+  appear where real locations exist.
+
+## D-015 — Shared execution architecture for LeetCode and Standard modes
+- **Context:** Standard Mode must run complete programs while LeetCode Mode keeps
+  `Solution` methods and existing test-case behavior.
+- **Decision:** Keep one session API and one `DebugState` snapshot shape across
+  modes; `server/execution.js` resolves mode-specific entry metadata and
+  adapters/drivers resolve actual entry points. Standard Mode launches Java
+  `main`, Python top-level/guarded `__main__`, and direct JS/TS scripts with
+  stdin, args, stdout, stderr, and exit codes.
+- **Consequences:** Both modes share Run/Debug/Submit, history, diagnostics, and
+  visual debugging; no second execution engine was introduced.
+
+## D-014 — Run, Debug, and Submit semantics
+- **Context:** Run/Debug/Submit needed unambiguous behavior across paused states.
+- **Decision:** Run executes the selected case to completion (auto-resuming as
+  needed); Debug pauses at the real entry for stepping/history; Submit locally
+  evaluates all visible LeetCode-mode test cases in isolated sessions.
+- **Consequences:** Standard nonzero exit without an uncaught exception is a
+  finished result with `exitCode`, not a fabricated runtime diagnostic.
+
+## D-013 — Full-workspace Light and Dark themes
+- **Context:** The earlier dark-shell/light-board split no longer matched the
+  LeetCode-inspired workspace or theme expectations.
+- **Decision:** Complete both Light and Dark themes across the entire workspace
+  using shared semantic tokens, prepaint the persisted theme before first paint,
+  switch over ~220–260 ms without layout shift, and respect
+  `prefers-reduced-motion`.
+- **Consequences:** Every component uses semantic tokens; theme preference lives
+  in `localStorage['trace.theme']`.
+
+## D-012 — Debug-scoped arrow-key stepping and toolbar cleanup
+- **Context:** The toolbar needed Previous/Next without crowding, and the Entry
+  Method dropdown was redundant in the two-pane UI.
+- **Decision:** Remove the Entry Method dropdown from the UI while keeping
+  internal wrapper/entry resolution intact. Plain Left/Right arrows mirror
+  Previous/Next only while debugging is active and available, never in
+  editor/input/select/textarea contexts, respecting boundaries, with no
+  duplicate listeners or unrelated shortcuts.
+- **Consequences:** Keyboard stepping uses the exact same actions as the
+  Previous/Next buttons; method selection no longer confuses users.
+
+## D-011 — TypeScript diagnostics scope
+- **Context:** Node type stripping runs TypeScript without adding a compiler
+  dependency.
+- **Decision:** Support TypeScript syntax and runtime diagnostics only; do not
+  add a TypeScript compiler or claim type checking.
+- **Consequences:** Type errors remain outside TRACE's TypeScript diagnostic
+  coverage unless a compiler dependency is approved later.
+
 ## D-010 — Trace recording via repeated engine steps
 - **Context:** Backward navigation needs earlier real states; engines are
   forward-only.

@@ -12,6 +12,12 @@ import { resolveProblem, importProblem, ProblemError } from './problem.js';
 import { PythonSession } from './adapters/python.js';
 import { JsSession } from './adapters/javascript.js';
 import { JavaSession } from './adapters/java.js';
+import { normalizeExecutionMode, resolveExecutionPlan, describeLeetCodeSignature } from './execution.js';
+import { suggestTestcases } from './analyzer.js';
+import {
+  TraceError, userInputError, debuggerError, errorEnvelope,
+  DIAGNOSTIC_CATEGORIES,
+} from './errors.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.join(__dirname, '..', 'web');
@@ -25,6 +31,8 @@ const HOST = process.env.HOST || '127.0.0.1';
 
 const sessions = new Map();
 const MAX_BODY = 2 * 1024 * 1024;
+const MAX_CODE = 256 * 1024;
+const MAX_SESSIONS = 8;
 const IDLE_MS = 30 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
@@ -96,7 +104,7 @@ function createSession(lang, cfg) {
     case 'javascript': return new JsSession(cfg);
     case 'java': return new JavaSession(cfg);
     default:
-      throw new Error(`No debugger engine is available for ${lang.label} yet.`);
+      throw debuggerError(`No debugger engine is available for ${lang.label} yet.`, { status: 400, code: 'NO_ENGINE' });
   }
 }
 
@@ -161,53 +169,92 @@ async function bootstrap() {
 async function startSession(body) {
   const languageId = body.language;
   const lang = getLanguage(languageId);
-  if (!lang) throw new Error(`Unknown language: ${languageId}`);
+  if (!lang) throw userInputError(`Unknown language: ${languageId}`, { code: 'UNKNOWN_LANGUAGE' });
   const code = String(body.code || '');
-  if (!code.trim()) throw new Error('Write some code first.');
+  if (!code.trim()) throw userInputError('Write some code first.', { code: 'EMPTY_CODE' });
+  if (Buffer.byteLength(code, 'utf8') > MAX_CODE) {
+    throw userInputError('Code is too large (limit: 256 KB).', { code: 'CODE_TOO_LARGE' });
+  }
+  const rejectSessionLimit = () => {
+    throw debuggerError('Too many active debug sessions. Stop or close one before starting another.', {
+      status: 429, code: 'SESSION_LIMIT', phase: 'start',
+    });
+  };
+  if (sessions.size >= MAX_SESSIONS) rejectSessionLimit();
 
   const runtime = (await detectRuntimes())[languageId];
   if (!lang.adapter) {
-    throw new Error(`${lang.label} does not have a debugger engine in this build yet. ` +
-      'Supported engines: Python3, JavaScript, TypeScript, Java.');
+    throw userInputError(`${lang.label} does not have a debugger engine in this build yet. ` +
+      'Supported engines: Python3, JavaScript, TypeScript, Java.', { code: 'NO_ENGINE' });
   }
   if (runtime && !runtime.available) {
-    throw new Error(runtime.reason || `${lang.label} is not installed.`);
+    throw debuggerError(runtime.reason || `${lang.label} is not installed.`, {
+      status: 503, code: 'RUNTIME_UNAVAILABLE', phase: 'start',
+    });
   }
 
-  const scan = scanMethods(languageId, code);
-  const method = body.method || scan.methods[0]?.name;
-  if (!method) {
-    throw new Error('Could not find an entry method. Define a `class Solution` method or a top-level function.');
-  }
-  const found = scan.methods.find((m) => m.name === method);
-  const params = found?.params || [];
-
-  let parsed;
-  try {
-    parsed = parseTestcase(body.input || '');
-  } catch (e) {
-    throw new TestcaseError(`Testcase: ${e.message}`);
-  }
-  if (parsed.design) {
-    throw new Error('Design-problem testcases (operation arrays) are not supported yet. ' +
-      'Paste the arguments for a single method call instead.');
+  const mode = normalizeExecutionMode(body.mode ?? body.executionMode);
+  const plan = resolveExecutionPlan(languageId, mode, code, { method: body.method });
+  if (!plan.ok) {
+    throw userInputError(plan.reason, {
+      code: mode === 'standard' ? 'NO_STANDARD_ENTRY' : 'NO_ENTRY_POINT',
+      phase: 'resolve',
+    });
   }
 
-  const args = alignArgs(parsed.args || [], params);
+  let method = '';
+  let methods = [];
+  let params = [];
+  let args = [];
+  let parsed = null;
+
+  if (mode === 'leetcode') {
+    method = plan.method;
+    methods = plan.methods || scanMethods(languageId, code).methods;
+    params = plan.params || [];
+    try {
+      parsed = parseTestcase(body.input || '');
+      if (parsed.design) {
+        throw new UserFacingTestcaseError('Design-problem testcases (operation arrays) are not supported yet. ' +
+          'Paste the arguments for a single method call instead.');
+      }
+      args = alignArgs(parsed.args || [], params);
+    } catch (e) {
+      throw userInputError(`Testcase: ${e.message}`, { code: 'INVALID_TESTCASE', phase: 'input' });
+    }
+    const sig = describeLeetCodeSignature(languageId, code, method, params);
+    if (sig.params.length) params = sig.params;
+  } else {
+    const rawArgs = Array.isArray(body.args) ? body.args : Array.isArray(body.cliArgs) ? body.cliArgs : [];
+    args = rawArgs.map((a) => String(a ?? ''));
+  }
+
   const cfg = {
     language: languageId,
     code,
-    method,
-    args,
-    params,
+    executionMode: mode,
+    entry: plan,
     breakpoints: Array.isArray(body.breakpoints) ? body.breakpoints.filter((n) => Number.isInteger(n)) : [],
+    stdin: typeof body.stdin === 'string' ? body.stdin : '',
+    cliArgs: mode === 'standard' ? args.map((a) => String(a ?? '')) : [],
     runtime,
   };
+  if (mode === 'leetcode') {
+    cfg.method = method;
+    cfg.args = args;
+    cfg.params = params;
+  }
 
+  // Recheck after asynchronous runtime detection so simultaneous starts cannot
+  // exceed the configured process budget.
+  if (sessions.size >= MAX_SESSIONS) rejectSessionLimit();
   const session = createSession(lang, cfg);
   const id = 'ses_' + crypto.randomUUID();
   sessions.set(id, {
-    id, session, lang, code, method, input: body.input || '',
+    id, session, lang, code, method, mode, entry: plan,
+    input: mode === 'leetcode' ? (body.input || '') : '',
+    stdin: cfg.stdin,
+    cliArgs: cfg.cliArgs,
     breakpoints: cfg.breakpoints, createdAt: Date.now(), lastUsed: Date.now(),
     lastState: null,
   });
@@ -233,17 +280,25 @@ async function startSession(body) {
   return {
     sessionId: id,
     state,
+    mode,
+    entry: plan,
     method,
-    methods: scan.methods,
+    methods,
     params,
     args,
     language: languageId,
   };
 }
 
+class UserFacingTestcaseError extends Error {}
+
 async function action(id, body) {
   const rec = sessions.get(id);
-  if (!rec) throw new Error('Session not found (it may have expired). Start a new debug session.');
+  if (!rec) {
+    throw new TraceError('Session not found (it may have expired). Start a new debug session.', {
+      status: 404, code: 'SESSION_NOT_FOUND', category: DIAGNOSTIC_CATEGORIES.DEBUGGER, phase: 'action',
+    });
+  }
   rec.lastUsed = Date.now();
   const act = body.action;
 
@@ -382,7 +437,7 @@ async function action(id, body) {
     const r = await rec.session.evaluate(String(body.expr || ''));
     return r;
   }
-  throw new Error(`Unknown action: ${act}`);
+  throw userInputError(`Unknown action: ${act}`, { code: 'UNKNOWN_ACTION' });
 }
 
 // ---------------------------------------------------------------------------
@@ -447,6 +502,19 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/bootstrap' && req.method === 'GET') {
       return sendJson(res, 200, await bootstrap());
     }
+    if (p === '/api/health' && req.method === 'GET') {
+      const runtimes = await detectRuntimes();
+      return sendJson(res, 200, {
+        status: 'ok',
+        activeSessions: sessions.size,
+        sessionLimit: MAX_SESSIONS,
+        codeLimitBytes: MAX_CODE,
+        runtimes: Object.fromEntries(Object.entries(runtimes).map(([id, runtime]) => [id, {
+          available: runtime.available, version: runtime.version,
+          debugSupported: runtime.debugSupported, reason: runtime.reason,
+        }])),
+      });
+    }
 
     if (p === '/api/problem' && req.method === 'GET') {
       const problem = await resolveProblem({
@@ -480,6 +548,19 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { cases });
     }
 
+    if (p === '/api/testcases/suggest' && req.method === 'POST') {
+      const body = await readBody(req);
+      const languageId = String(body.language || '');
+      if (!getLanguage(languageId)) {
+        throw userInputError(`Unknown language: ${languageId}`, { code: 'UNKNOWN_LANGUAGE' });
+      }
+      return sendJson(res, 200, suggestTestcases({
+        language: languageId,
+        code: String(body.code || ''),
+        mode: body.mode,
+      }));
+    }
+
     const m = p.match(/^\/api\/sessions\/([^/]+)\/action$/);
     if (m && req.method === 'POST') {
       const body = await readBody(req);
@@ -502,13 +583,19 @@ const server = http.createServer(async (req, res) => {
 
     return serveStatic(req, res, p);
   } catch (e) {
-    const message = e?.message || 'Internal error';
-    const status = e instanceof ProblemError ? 400
-      : /not found|Unknown|Write some code|Missing testcase|Testcase:|does not have|not installed|not supported|could not find|Enter a LeetCode/i.test(message)
-        ? 400
-        : 500;
-    if (status === 500) console.error('[trace]', e);
-    sendJson(res, status, { error: message });
+    if (e instanceof ProblemError && !e.category) {
+      e.status = 400;
+      e.code = 'PROBLEM_LOOKUP';
+      e.category = DIAGNOSTIC_CATEGORIES.INVALID_INPUT;
+    }
+    if (e instanceof TestcaseError && !e.category) {
+      e.status = 400;
+      e.code = 'INVALID_TESTCASE';
+      e.category = DIAGNOSTIC_CATEGORIES.INVALID_INPUT;
+    }
+    const { status, payload } = errorEnvelope(e);
+    if (status >= 500) console.error('[trace]', e);
+    sendJson(res, status, payload);
   }
 });
 
