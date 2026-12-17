@@ -29,6 +29,13 @@ const PORT = Number(
 );
 const HOST = process.env.HOST || '127.0.0.1';
 
+const ALLOWED_ORIGINS = new Set(
+  String(process.env.TRACE_ALLOWED_ORIGINS || process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((value) => value.trim().replace(/\/$/, ''))
+    .filter(Boolean),
+);
+
 const sessions = new Map();
 const MAX_BODY = 2 * 1024 * 1024;
 const MAX_CODE = 256 * 1024;
@@ -64,6 +71,14 @@ function sendJson(res, status, obj) {
 function isAllowedOrigin(origin) {
   if (!origin) return true; // curl, smoke tests, same-process clients
   if (origin.startsWith('chrome-extension://') || origin.startsWith('moz-extension://')) return true;
+  const normalizedOrigin = origin.replace(/\/$/, '');
+  if (ALLOWED_ORIGINS.has(normalizedOrigin)) return true;
+  try {
+    const u = new URL(normalizedOrigin);
+    for (const allowed of ALLOWED_ORIGINS) {
+      if (allowed.startsWith('*.') && u.protocol === 'https:' && u.hostname.endsWith(allowed.slice(1))) return true;
+    }
+  } catch { /* fall through to the local-development check */ }
   try {
     const u = new URL(origin);
     return (u.hostname === '127.0.0.1' || u.hostname === 'localhost')

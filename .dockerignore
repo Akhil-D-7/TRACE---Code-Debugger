@@ -1,0 +1,7 @@
+.git
+.vercel
+node_modules
+docs
+tools
+extension
+*.log

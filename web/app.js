@@ -17,8 +17,14 @@ const ONBOARDING_PREVIEW = new URLSearchParams(location.search).get('onboardingP
 // Configure these after the public GitHub repository and Vercel hostname are finalized.
 const TRACE_CONFIG = Object.freeze({
   repositoryUrl: '', // TODO: https://github.com/<owner>/<repository>
-  deployedUrl: '', // TODO: https://<deployment>.vercel.app
+  deployedUrl: 'https://trace-code-debugger.vercel.app/',
 });
+// Empty for local same-origin development. Hosted frontends set window.TRACE_API_BASE
+// in web/config.js (e.g. https://trace-backend.onrender.com) to reach the deployed backend.
+const API_BASE = String(window.TRACE_API_BASE || '').replace(/\/+$/, '');
+function apiUrl(path) {
+  return `${API_BASE}${path.startsWith('/') ? path : `/${path}`}`;
+}
 const LINE_H = 18;
 const PAD_Y = 12;
 const PAD_X = 16;
@@ -1140,7 +1146,7 @@ async function api(method, path, body, timeoutMs = 30000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(path, {
+    const res = await fetch(apiUrl(path), {
       method,
       headers: body !== undefined ? { 'content-type': 'application/json' } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -3966,7 +3972,7 @@ function bindEvents() {
   window.addEventListener('pagehide', () => {
     if (!app.sessionId) return;
     try {
-      fetch(`/api/sessions/${app.sessionId}`, { method: 'DELETE', keepalive: true });
+      fetch(apiUrl(`/api/sessions/${app.sessionId}`), { method: 'DELETE', keepalive: true });
     } catch { /* ignore */ }
   });
 }
