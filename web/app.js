@@ -2906,6 +2906,14 @@ function applyState(state, { focus = false, history = false } = {}) {
   updateSideHintForState(state);
   updateControls();
 
+  if (!history && state.status === 'paused') {
+    // Keep the current snapshot (banner + variables) in view while stepping.
+    // A stale downward scroll position can otherwise leave the last paused
+    // snapshot apparently missing above the fold. Exception/error reveals
+    // below are scheduled in rAF and still run after this reset.
+    els.boardBody.scrollTop = 0;
+  }
+
   if (!history && (state.status === 'finished' || state.status === 'error')) {
     // Always bring the terminal section into view: the diagnostic for errors,
     // stderr when a finished program wrote to it (otherwise it sits below the
