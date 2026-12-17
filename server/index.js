@@ -35,6 +35,8 @@ const ALLOWED_ORIGINS = new Set(
     .map((value) => value.trim().replace(/\/$/, ''))
     .filter(Boolean),
 );
+// The deployed Vercel frontend is the intended cross-origin caller for the hosted backend.
+ALLOWED_ORIGINS.add('https://trace-code-debugger.vercel.app');
 
 const sessions = new Map();
 const MAX_BODY = 2 * 1024 * 1024;
