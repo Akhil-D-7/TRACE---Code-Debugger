@@ -27,7 +27,10 @@ export class PythonSession extends SessionBase {
     this.exited = false;
     this.finishedEmitted = false;
     this.buffer = '';
-    this.python = cfg.pythonCommand || process.env.LEETSCOPE_PYTHON || 'python';
+    this.python = cfg.pythonCommand
+      || cfg.runtime?.command
+      || process.env.LEETSCOPE_PYTHON
+      || (process.platform === 'win32' ? 'python' : 'python3');
   }
 
   diagnosticFromEvent(ev) {

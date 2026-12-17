@@ -289,51 +289,41 @@ function startWelcome(onDone) {
     welcomeTimer = setTimeout(() => { overlay.remove(); onDone?.(); }, reduced ? 0 : 180);
   };
   if (reduced) { finish(); return; }
-  const beginFlight = () => requestAnimationFrame(() => {
-    const sources = [movingLogo, movingName];
-    const targets = [targetLogo, targetName];
-    const start = sources.map((node) => node.getBoundingClientRect());
-    const destination = targets.map((node) => node.getBoundingClientRect());
-    const values = sources.map((node, i) => {
-      const a = start[i], b = destination[i];
-      return { dx: b.left - a.left, dy: b.top - a.top, sx: b.width / a.width, sy: b.height / a.height };
-    });
-    const duration = 1750;
-    const animations = sources.map((node, i) => {
-      const v = values[i];
-      const fromStyle = getComputedStyle(node);
-      const computed = getComputedStyle(targets[i]);
-      const toStyle = {
-        width: computed.width, height: computed.height,
-        borderRadius: computed.borderRadius,
-        fontSize: computed.fontSize, letterSpacing: computed.letterSpacing,
-        color: computed.color, backgroundColor: computed.backgroundColor,
-        borderColor: computed.borderColor, boxShadow: computed.boxShadow,
-      };
-      return node.animate([
-        {
-          transform: 'translate(0, 0) scale(1, 1)',
-          width: fromStyle.width, height: fromStyle.height,
-          borderRadius: fromStyle.borderRadius,
-          fontSize: fromStyle.fontSize, letterSpacing: fromStyle.letterSpacing,
-          color: fromStyle.color, backgroundColor: fromStyle.backgroundColor,
-          borderColor: fromStyle.borderColor, boxShadow: fromStyle.boxShadow,
-        },
-        {
-          transform: `translate(${v.dx}px, ${v.dy}px) scale(${v.sx}, ${v.sy})`,
-          width: toStyle.width, height: toStyle.height,
-          borderRadius: toStyle.borderRadius,
-          fontSize: toStyle.fontSize, letterSpacing: toStyle.letterSpacing,
-          color: toStyle.color, backgroundColor: toStyle.backgroundColor,
-          borderColor: toStyle.borderColor, boxShadow: toStyle.boxShadow,
-        },
-      ], { duration, easing: 'cubic-bezier(.65, 0, .35, 1)', fill: 'forwards' });
-    });
-    overlay.classList.add('flight');
-    Promise.allSettled(animations.map((animation) => animation.finished)).then(finish);
-    welcomeTimer = setTimeout(finish, duration + 500);
-  });
-  const entranceAnimations = overlay.querySelector('.welcome-identity')?.getAnimations() || [];
+  const beginFlight = () => {
+    // Hold the formed identity briefly so the user can register it before it travels.
+    welcomeTimer = setTimeout(() => requestAnimationFrame(() => {
+      const sources = [movingLogo, movingName];
+      const targets = [targetLogo, targetName];
+      const start = sources.map((node) => node.getBoundingClientRect());
+      const destination = targets.map((node) => node.getBoundingClientRect());
+      const duration = 1800;
+      const animations = sources.map((node, i) => {
+        const a = start[i];
+        const b = destination[i];
+        const dx = b.left - a.left;
+        const dy = b.top - a.top;
+        const sx = b.width / a.width;
+        const sy = b.height / a.height;
+        // Transform-only flight from the node's own top-left: no width/height
+        // animation (and therefore no reflow or squish), landing exactly on
+        // the header logo/name rectangles for a seamless handoff.
+        node.style.transformOrigin = '0 0';
+        return node.animate([
+          { transform: 'translate(0px, 0px) scale(1, 1)', opacity: 1 },
+          { transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`, opacity: 1 },
+        ], { duration, easing: 'cubic-bezier(.65, 0, .35, 1)', fill: 'forwards' });
+      });
+      overlay.classList.add('flight');
+      Promise.allSettled(animations.map((animation) => animation.finished)).then(finish);
+      welcomeTimer = setTimeout(finish, duration + 500);
+    }), 400);
+  };
+  const animatedNodes = [
+    movingLogo,
+    movingName,
+    ...overlay.querySelectorAll('.welcome-logo path, .welcome-logo circle, .welcome-letter'),
+  ];
+  const entranceAnimations = animatedNodes.flatMap((node) => node.getAnimations?.() || []);
   if (entranceAnimations.length) {
     Promise.allSettled(entranceAnimations.map((animation) => animation.finished)).then(beginFlight);
   } else {
@@ -1233,12 +1223,32 @@ const DECLARATION_WORDS = new Set(('class interface enum record def function fun
 const NUMBER_RE = /^(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+)?)[fFdDlLjJ]?$/;
 const ESCAPE_RE = /\\(?:x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3}|[\s\S])/g;
 
+function isIdentifierToken(token) {
+  if (!token) return false;
+  const first = token.charCodeAt(0);
+  const firstOk = (first >= 65 && first <= 90)
+    || (first >= 97 && first <= 122)
+    || first === 95
+    || first === 36;
+  if (!firstOk) return false;
+  for (let i = 1; i < token.length; i++) {
+    const c = token.charCodeAt(i);
+    const ok = (c >= 65 && c <= 90)
+      || (c >= 97 && c <= 122)
+      || (c >= 48 && c <= 57)
+      || c === 95
+      || c === 36;
+    if (!ok) return false;
+  }
+  return true;
+}
+
 function classifyToken(t, lang, kw, prevWord) {
   if (t.startsWith('//') || t.startsWith('/*')) return 'com';
   if (t.startsWith('#')) return (lang === 'python3' || lang === 'ruby') ? 'com' : 'pre';
   if (t.startsWith('"') || t.startsWith("'") || t.startsWith('`')) return 'str';
   if (NUMBER_RE.test(t)) return 'num';
-  if (/^[A-Za-z_$][\w$]*$/.test(t)) {
+  if (isIdentifierToken(t)) {
     if (LITERALS.has(t)) return 'lit';
     if (TYPE_NAMES[lang]?.has(t)) return 'type';
     if (DECLARATION_WORDS.has(prevWord)) return 'def';
@@ -1263,8 +1273,11 @@ function highlightString(token) {
   return `<span class="tok-str">${out}</span>`;
 }
 
-function highlightCode(code, lang) {
-  const kw = KEYWORDS[lang] || KEYWORDS.javascript;
+const highlightRegexCache = new Map();
+
+function highlightRegex(lang) {
+  let re = highlightRegexCache.get(lang);
+  if (re) return re;
   const isHashComment = lang === 'python3' || lang === 'ruby';
   const isC = lang === 'c' || lang === 'cpp';
   const parts = [
@@ -1281,7 +1294,15 @@ function highlightCode(code, lang) {
     '[A-Za-z_$][\\w$]*',
     '[\\s\\S]',
   );
-  const re = new RegExp(parts.join('|'), 'g');
+  re = new RegExp(parts.join('|'), 'g');
+  highlightRegexCache.set(lang, re);
+  return re;
+}
+
+function highlightCode(code, lang) {
+  const kw = KEYWORDS[lang] || KEYWORDS.javascript;
+  const re = highlightRegex(lang);
+  re.lastIndex = 0;
   let out = '';
   let last = 0;
   let prevWord = '';
@@ -1293,7 +1314,7 @@ function highlightCode(code, lang) {
     const cls = classifyToken(token, lang, kw, prevWord);
     if (cls === 'str') out += highlightString(token);
     else out += cls ? `<span class="tok-${cls}">${escHtml(token)}</span>` : escHtml(token);
-    if (/^[A-Za-z_$][\w$]*$/.test(token)) prevWord = token;
+    if (isIdentifierToken(token)) prevWord = token;
     last = m.index + token.length;
   }
   if (last < code.length) out += escHtml(code.slice(last));
@@ -1328,13 +1349,18 @@ function diagLineNumber(diag) {
 }
 
 let charMeasureCanvas = null;
+let charMeasureCache = null;
 function measureEditorCharWidth() {
   try {
     const cs = getComputedStyle(els.codeInput);
+    const font = `${cs.fontSize} ${cs.fontFamily}`;
+    if (charMeasureCache && charMeasureCache.font === font) return charMeasureCache.width;
     if (!charMeasureCanvas) charMeasureCanvas = document.createElement('canvas');
     const ctx = charMeasureCanvas.getContext('2d');
-    ctx.font = `${cs.fontSize} ${cs.fontFamily}`;
-    return ctx.measureText('M').width || 7.8;
+    ctx.font = font;
+    const width = ctx.measureText('M').width || 7.8;
+    charMeasureCache = { font, width };
+    return width;
   } catch {
     return 7.8;
   }
@@ -1385,9 +1411,15 @@ function renderEditor() {
 }
 
 function editorLineCount() {
-  const lines = els.codeInput.value.split('\n');
-  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
-  return Math.max(lines.length, 1);
+  const value = els.codeInput.value;
+  let count = 1;
+  for (let i = 0; i < value.length; i++) {
+    if (value.charCodeAt(i) === 10) count++;
+  }
+  // Match the previous split/pop semantics for a trailing newline without
+  // allocating a line array for large files.
+  if (value.endsWith('\n')) count--;
+  return Math.max(1, count);
 }
 
 function renderGutter() {
@@ -1400,20 +1432,16 @@ function renderGutter() {
     if (line) diagLines.add(line);
   }
   const currentDiagLine = diagLineNumber(currentDiagnostic());
-  const frag = document.createDocumentFragment();
+  const rows = [];
   for (let i = 1; i <= count; i++) {
-    const row = el('div', 'gutter-line'
+    const cls = 'gutter-line'
       + (bps.has(i) ? ' has-bp' : '')
       + (app.currentLine === i ? ' current' : '')
       + (diagLines.has(i) ? ' has-diag' : '')
-      + (currentDiagLine === i ? ' diag-current' : ''));
-    row.dataset.line = String(i);
-    row.appendChild(el('span', 'bp-dot'));
-    row.appendChild(el('span', 'ln', String(i)));
-    frag.appendChild(row);
+      + (currentDiagLine === i ? ' diag-current' : '');
+    rows.push(`<div class="${cls}" data-line="${i}"><span class="bp-dot"></span><span class="ln">${i}</span></div>`);
   }
-  els.gutterInner.innerHTML = '';
-  els.gutterInner.appendChild(frag);
+  els.gutterInner.innerHTML = rows.join('');
 }
 
 let scrollFrame = 0;
@@ -3447,6 +3475,7 @@ function renderScopes(scopes) {
     return;
   }
 
+  const scopeFrag = document.createDocumentFragment();
   for (const scope of scopes) {
     if (!scope.variables || !scope.variables.length) continue;
     const box = el('div', 'scope');
@@ -3463,8 +3492,9 @@ function renderScopes(scopes) {
       body.appendChild(makeVarNode(v, 0, { change }));
     }
     box.appendChild(body);
-    els.scopes.appendChild(box);
+    scopeFrag.appendChild(box);
   }
+  els.scopes.appendChild(scopeFrag);
   renderedVariableValues = currentValues;
 }
 

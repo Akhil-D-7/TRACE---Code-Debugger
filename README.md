@@ -1,114 +1,162 @@
-# TRACE
+# TRACE 🚀
 
-A local, zero-dependency visual debugger for LeetCode-style solutions. Combines a LeetCode-inspired workspace with real runtime execution tracing (Java JDI/JDWP, Python `sys.settrace`, Node.js CDP for JavaScript/TypeScript).
+## Watch your code think — step by step 🧠✨
 
-Every displayed line, variable, stack frame, stdout, and return value comes from an actual language runtime — never from simulated or fabricated traces.
+**TRACE** turns invisible execution into a movie you can scrub, pause, and replay.
 
-## Requirements
+Instead of staring at a final output and guessing what went wrong, you can watch every variable change, every loop turn, every object grow — exactly as it happens inside Python, JavaScript, TypeScript, and Java.
 
-- **Node.js** `>= 20`
-- Language runtimes (only available languages are enabled in the UI):
-  - **Java**: Full JDK (`javac` + `java`) on `PATH` or via `JAVA_HOME`
-  - **Python3**: `python` / `python3`
-  - **JavaScript / TypeScript**: Node.js (built-in)
+> No fake traces. No made-up variables. No invented outputs.
+> Just your real code, running for real. 🎯
 
-## Quick Start
+🌐 **Try the live app:** https://trace-code-debugger.vercel.app/
+
+---
+
+## 😵‍💫 The problem
+
+You run your solution… and get:
+
+```text
+Wrong Answer ❌
+```
+
+Okay… but **where**? Which variable flipped? Which loop iteration broke everything? Which edge case exposed the bug?
+
+Printing endless `console.log()`s is slow. Re-running from the start every time is painful.
+
+## ✨ Meet TRACE
+
+TRACE opens like a coding moment: the logo draws itself, the name **TRACE** types itself in like code ⌨️, then the brand glides into the top-left corner and your workspace is ready.
+
+From there, you get a beautiful two-pane debugger:
+
+```text
+┌─────────────────────────────┬─────────────────────────────┐
+│  💻 Editor + Test Cases      │  🧪 Live Execution Board    │
+│  Write / paste code          │  Variables • Stack • Output │
+│  Add inputs                  │  Results • Errors • State   │
+└─────────────────────────────┴─────────────────────────────┘
+```
+
+Editor on the left. The truth about your program on the right.
+
+---
+
+## 🦸 Superpowers
+
+### ⏪ Time-travel debugging
+Press **Debug**, pause at the very first real execution line, then step with **Next / Previous** — or simply use your **← → arrow keys** while debugging. Go backwards and watch variables rewind like a video. ⏮️▶️
+
+### 🔍 See your data come alive
+Arrays, lists, maps, objects, strings, numbers — inspect live values as they change. Expand collections and peek inside the exact snapshot you’re viewing. 🧬
+
+### 🧭 Two modes, one debugger
+
+**🎓 LeetCode Mode**
+Perfect for interview practice and problem solving. Runs `Solution` methods in Java/Python and top-level functions in JavaScript/TypeScript using your test cases.
+
+**💻 Standard Mode**
+For complete programs. Run real entry points — Java `main`, Python scripts including `__main__`, and JavaScript/TypeScript programs — with **stdin**, **CLI args**, **stdout**, **stderr**, and **exit codes**.
+
+### 🧪 Test cases without the guesswork
+Use the built-in examples, add your own, or tap **GET TEST CASES** ✨
+
+TRACE studies your signature/types and suggests editable input examples when it is confident. It will **never invent an expected output** for you — because fake data helps no one. 🚫🎭
+
+You can edit, add, delete, or restore cases anytime.
+
+### 🚦 Errors that actually explain themselves
+No more one giant red wall of text. TRACE separates:
+
+- 🛑 **Syntax Error**
+- 🔨 **Compilation Error**
+- 💥 **Runtime Error**
+- ❌ **Wrong Answer**
+- 📥 **Invalid Input**
+- ⏱️ **Execution Timeout**
+- 🧯 **Internal Debugger Error**
+
+When the runtime gives a location, TRACE highlights the exact line/column in your editor and marks it in the gutter. Multiple errors? Step through them one by one. 🎯
+
+### 🌗 A workspace that feels premium
+- Complete **Light / Dark** themes across the entire workspace 🌙☀️
+- Resizable editor + board split ↔️
+- Click line numbers for **breakpoints** 🔴
+- Find & replace right in the editor 🔎
+- Smooth, modern dropdowns and buttons ✨
+- Responsive layout for smaller screens 📱
+
+---
+
+## 🎯 Perfect for
+
+- 🎓 **Interview preparation** — understand why your solution passes or fails
+- 📚 **Learning programming** — finally *see* loops, recursion, and data structures move
+- 🐛 **Debugging nasty edge cases** — empty arrays, negatives, off-by-one bugs, null traps
+- 🧪 **Testing complete programs** — stdin, args, stderr, exit codes, the whole story
+- 🧠 **Building intuition** — because watching execution beats memorizing it
+
+---
+
+## 💻 Works with
+
+| Language | Vibe |
+|---|---|
+| 🐍 **Python 3** | Clean traces, friendly debugging |
+| ⚡ **JavaScript** | Live Node execution snapshots |
+| 🛠️ **TypeScript** | JS power + type annotations |
+| ☕ **Java** | Real JVM debugging with JDWP |
+
+---
+
+## 🚀 Try it now
+
+### 🌐 Online
+Open the live app and start debugging:
+
+**https://trace-code-debugger.vercel.app/**
+
+### 🏠 Run it locally
+
+You need Node.js installed, plus the language runtimes you want to debug — Python 3 and/or a JDK for Java. JavaScript/TypeScript use Node itself.
 
 ```bash
 npm start
 ```
 
-Open `http://127.0.0.1:7331` in your browser.
+Then open:
 
-### Browser Extension (Optional)
+```text
+http://127.0.0.1:7331
+```
 
-Load `extension/` as an unpacked Manifest V3 extension in Chrome/Edge/Brave (`chrome://extensions` → Developer mode → **Load unpacked**). See [extension/README.md](extension/README.md) for details.
+No installs are needed in anyone’s browser when using the hosted version — the backend server runs the languages for you. 🖥️➡️🌐
 
-## Phase 4 Workspace
+### 🧩 Browser extension (optional)
+Load the `extension/` folder as an unpacked extension to send your current LeetCode problem/code into TRACE with one click. 🧩✨
 
-TRACE is a two-pane, LeetCode-inspired visual debugger: editor and test controls
-on the left, and the live debugging board (variables, objects, arrays, call
-stack, output, results, diagnostics) on the right. The custom highlighted
-textarea editor and draggable/resizable divider are preserved.
+---
 
-### Execution modes
+## ⚠️ Good to know
 
-- **LeetCode Mode** runs `Solution` methods for Java/Python and top-level
-  functions for JavaScript/TypeScript, using the selected test case. **Submit**
-  is available only in this mode and performs a **local evaluation of the
-  visible test cases** — nothing is sent to LeetCode and no hidden tests are
-  claimed. Cases without expected output are reported as not compared.
-- **Standard Mode** runs complete programs through their real entry points:
-  Java conventional `main(String[] args)` / `main(String args[])` or another
-  conventional `main`, Python top-level/guarded `__main__` scripts, and
-  JavaScript/TypeScript scripts. It supports stdin, CLI arguments, stdout,
-  stderr, and exit codes while keeping visual debugging available. Standard
-  Mode hides **Submit**.
-- Both modes share one execution architecture and compatible `DebugState`
-  snapshots. Each mode keeps its own editable test-case set.
+A few honest limitations so there are no surprises:
 
-### Controls and shortcuts
+- 🖥️ **Execution needs the TRACE backend.** The pretty frontend alone cannot run Python/Java sessions — that’s why the live site pairs Vercel (frontend) with a hosted backend server.
+- 📝 **Submit is practice-only.** In LeetCode Mode, Submit checks your visible test cases locally. It is not an official LeetCode submission and does not claim hidden-test results.
+- 🛠️ **TypeScript type errors aren’t checked.** TRACE catches TypeScript syntax/runtime problems, but it is not a full TypeScript compiler.
+- 🎲 **GET TEST CASES won’t guess.** If your Python/JavaScript parameters have no types, or a Standard program’s stdin format is unknown, TRACE will tell you instead of inventing inputs.
+- 🧩 **Design-problem operation sequences aren’t supported yet.** Classic single-method problems work beautifully.
+- 🎞️ **Very long traces are capped** to keep the app fast and safe; TRACE flags it when a trace is truncated.
+- ✏️ **The editor is intentionally lightweight.** It’s a fast custom editor with highlighting and breakpoints — not a full IDE like VS Code.
+- 🔒 **Hosted debugging should stay trusted.** Code runs on the backend server, so the hosted demo is meant for learning and practice — not untrusted production workloads.
 
-- The toolbar contains TRACE branding, language, execution mode, **Run**,
-  **Submit** (LeetCode Mode only), **Debug**, **Previous**, **Next**, **Stop**,
-  and the Light/Dark theme toggle. The redundant Entry Method dropdown was
-  removed; method selection remains internal to the engines.
-- **Run** executes the selected case to completion. **Debug** pauses at the real
-  entry point for stepping and history. **Submit** locally evaluates all visible
-  LeetCode-mode test cases in isolated sessions.
-- Plain **Left/Right arrow** keys invoke Previous/Next through the same actions
-  only while debugging is active and the action is available. Arrows are never
-  intercepted inside the editor, inputs, selects, or textareas, and no unrelated
-  shortcuts were added.
+---
 
-### Themes and diagnostics
+## 💡 The TRACE promise
 
-- Complete **Light** and **Dark** themes cover the whole workspace, including
-  the board, with shared semantic tokens. The theme is pre-applied before first
-  paint, persisted in `localStorage`, switches smoothly over ~220–260 ms without
-  layout shift, and respects `prefers-reduced-motion`.
-- Structured diagnostics use the exact categories **Syntax Error**,
-  **Compilation Error**, **Runtime Error**, **Wrong Answer**, **Invalid Input**,
-  **Execution Timeout**, and **Internal Debugger Error**. They show category,
-  error type/name, message, file, line/column when available, source location,
-  technical details, and stack trace without fabricating missing fields.
-- The editor highlights diagnostic ranges when available, adds gutter markers,
-  supports Next/Previous navigation across multiple diagnostics, preserves user
-  code, and honestly labels generated-wrapper locations when they cannot be
-  mapped to user source. Wrong Answer remains a separate result category.
+> If TRACE shows a variable, a line, an output, an error, or a result — it came from your code actually running.
+> **Real execution. Real snapshots. Real understanding.** ✅
 
-### Test case generation
-
-- **GET TEST CASES** analyzes the current code/signature/annotations and appends
-  editable generated examples only when input types or program invocation can
-  be confidently determined. Unannotated Python/JavaScript parameters or
-  Standard programs consuming unknown stdin/arguments produce an explicit
-  missing-information explanation instead of guessed inputs.
-- Generated cases are labelled as suggested examples, separate from public
-  problem examples, and start with blank expected outputs. They support edit,
-  add, delete, and Restore defaults. After execution, actual output/status is
-  shown; TRACE never fabricates expected outputs or claims hidden LeetCode tests.
-
-## Scripts
-
-- `npm start` — Start the local TRACE server on `http://127.0.0.1:7331`
-- `npm run dev` — Start in dev mode
-- `npm run smoke` — Run the 4-engine stepping/expand/eval smoke test (`tools/smoke.mjs`)
-- `npm test` — Run the Phase 4 backend regression suite (`tools/test.mjs`: engine traces, Java boundaries/recursion/exceptions, structured diagnostics, Standard Mode stdin/args/stdout/stderr/exit codes, testcase parsing/generation/suggestions, and problem API)
-- `npm run test:ui` — Run the headless-Chrome UI regression (`tools/ui-test.mjs`: 108 checks covering toolbar/controls, complete themes/prepaint/reduced motion, editor metrics/editing/splitter/responsive layouts, testcase CRUD and GET TEST CASES, LeetCode Run/Wrong Answer/Debug/arrows/Stop/history, all diagnostic categories and multi-error navigation, Standard Mode, local Submit, and reload persistence). Set `CHROME_PATH` if Chrome is not in a standard location.
-- `npm run benchmark` — Run the repeatable Phase 4 benchmark suite (`tools/benchmark.mjs`: startup, API and UI execution for Java/Python/JS/TS and LeetCode Java, histories, large data, theme switching, resizing, editor content, error navigation, and repeated lifecycle operations). Add `-- --json docs/benchmarks/latest.json` to save raw samples. Measured results and methodology are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
-
-## Architecture & Limitations
-
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/DECISIONS.md](docs/DECISIONS.md), [docs/CHECKLIST.md](docs/CHECKLIST.md), and [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
-
-- **Supported engines:** Java, Python3, JavaScript, TypeScript.
-- **TypeScript diagnostics:** TRACE uses Node's existing type stripping, so
-  TypeScript diagnostics cover syntax and runtime errors only; full type
-  checking is not performed and no compiler dependency was added.
-- **Design-problem sequences** (class-method operation arrays) are detected and rejected with a clear message.
-- **Live LeetCode fetch:** Uses public problem pages (`__NEXT_DATA__`) with built-in offline catalog fallback, manual statement paste, and browser extension import. Authenticated LeetCode Run/Submit panels were not inspected without login.
-- **Trace caps:** The UI records up to 3,000 steps per trace (server default 4,000, hard ceiling 8,000) to prevent runaway loops; truncated traces are flagged in the UI.
-- **Local execution:** user code runs as a local child process. TRACE does not sandbox network access, so only run code you trust.
-- **Local Submit:** Submit is a local comparison over visible test cases, not an official LeetCode submission and not a judge for hidden tests.
-- **Extension:** optional and loaded unpacked manually. Branded Chrome 137+ silently ignores the `--load-extension` command-line flag.
+Now stop guessing why your code failed.
+**Watch it happen.** 👀🚀
