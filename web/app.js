@@ -2906,6 +2906,16 @@ function applyState(state, { focus = false, history = false } = {}) {
   updateSideHintForState(state);
   updateControls();
 
+  if (!history && (state.status === 'finished' || state.status === 'error')) {
+    // Always bring the terminal section into view: the diagnostic for errors,
+    // stderr when a finished program wrote to it (otherwise it sits below the
+    // fold under Result/Stdout), and the result otherwise.
+    const terminalTarget = state.status === 'error'
+      ? els.errorBlock
+      : (els.stderrSection && !els.stderrSection.hidden ? els.stderrSection : els.resultSection);
+    revealBoardSection(terminalTarget);
+  }
+
   if (focus && state.status === 'paused') {
     // The board is always visible; current-line reveal happens above.
     revealLine(state.line || app.currentLine || 1);
@@ -2973,12 +2983,20 @@ function revealBoardSection(node) {
   if (!node || node.hidden || !els.boardBody) return;
   requestAnimationFrame(() => {
     if (!node.isConnected || node.hidden) return;
+    // In the stacked layout the board body itself does not scroll; bring the
+    // section into the page viewport instead.
+    if (isStackedLayout()) {
+      node.scrollIntoView({ block: 'start', behavior: 'auto' });
+      return;
+    }
     const bodyRect = els.boardBody.getBoundingClientRect();
     const rect = node.getBoundingClientRect();
     if (rect.top >= bodyRect.top + 8 && rect.bottom <= bodyRect.bottom - 8) return;
     const target = els.boardBody.scrollTop + rect.top - bodyRect.top - 1;
-    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    els.boardBody.scrollTo({ top: Math.max(0, target), behavior: reduced ? 'auto' : 'smooth' });
+    // Terminal reveals must land immediately and reliably; a smooth scroll
+    // can be interrupted by the next render and leave the final snapshot
+    // apparently missing below the fold.
+    els.boardBody.scrollTo({ top: Math.max(0, target), behavior: 'auto' });
   });
 }
 
